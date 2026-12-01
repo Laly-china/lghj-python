@@ -34,31 +34,133 @@ def admin_pager(key: str, current: int, total: int, size: int) -> int | None:
 
 if tab_user.open:
     st.session_state.setdefault("adm_user_page", 1)
-    params = {"pageNum": st.session_state.adm_user_page, "pageSize": 10}
-    if kw := st.text_input("用户名/昵称筛选", key="adm_user_kw"):
+    kw = st.text_input("用户名/昵称筛选", key="adm_user_kw").strip()
+    if kw != st.session_state.get("adm_user_kw_prev", ""):
+        st.session_state.adm_user_kw_prev = kw
+        st.session_state.adm_user_page = 1
+        st.session_state.pop("adm_user_del_confirm", None)
+
+    params: dict = {"current": st.session_state.adm_user_page, "size": 10}
+    if kw:
         params["keyword"] = kw
     rows, total = api.admin_user_page(params)
-    st.caption("注：原系统 UserVO 不含用户 id（历史契约），本页仅支持查看与新增；启停/删除请经数据库或后续接口扩展")
+    # 删完本页最后一条后若当前页为空，自动回退上一页
+    if not rows and st.session_state.adm_user_page > 1 and total > 0:
+        st.session_state.adm_user_page = max(1, st.session_state.adm_user_page - 1)
+        st.rerun()
+
+    me_id = user.get("id")
+    confirm_uid = st.session_state.get("adm_user_del_confirm")
+
     if rows:
-        df = pd.DataFrame(
-            [
-                {
-                    "username": r.get("username"),
-                    "email": r.get("email") or "-",
-                    "phone": r.get("phone") or "-",
-                    "sex": r.get("sex") or "-",
-                    "userType": r.get("userType"),
-                    "status": r.get("status"),
-                    "createTime": r.get("createTime"),
-                }
-                for r in rows
-            ]
-        )
-        st.dataframe(df, hide_index=True, width="stretch")
+        for r in rows:
+            uid = r.get("id")
+            uname = r.get("username") or ""
+            nick = r.get("nickName") or ""
+            nick_txt = f" ({nick})" if nick and nick != uname else ""
+            is_enabled = r.get("statusCode") == 1
+            is_self = uid is not None and uid == me_id
+            status_color = "#00A67D" if is_enabled else "#E64545"
+            status_label = r.get("status") or ("正常" if is_enabled else "禁用")
+
+            with st.container(border=True):
+                c_info, c_toggle, c_del = st.columns([3.8, 1.0, 1.3])
+                with c_info:
+                    st.markdown(
+                        f"**{uname}**{nick_txt}　"
+                        f"<span style='color:#6B7280;font-size:12px'>ID {uid} · {r.get('userType') or '-'}</span>　"
+                        f"<span style='color:{status_color};font-size:12px;font-weight:600'>● {status_label}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    meta_parts = [
+                        f"邮箱 {r.get('email') or '-'}",
+                        f"手机 {r.get('phone') or '-'}",
+                        f"性别 {r.get('sex') or '-'}",
+                        f"创建 {r.get('createTime') or '-'}",
+                    ]
+                    st.caption(" · ".join(meta_parts))
+                with c_toggle:
+                    if is_self:
+                        st.button(
+                            "当前账号",
+                            key=f"adm_u_self_{uid}",
+                            disabled=True,
+                            use_container_width=True,
+                            help="不能禁用当前登录的管理员账号",
+                        )
+                    elif is_enabled:
+                        if st.button(
+                            "禁用",
+                            key=f"adm_u_dis_{uid}",
+                            icon=":material/block:",
+                            use_container_width=True,
+                        ):
+                            ok, msg = api.admin_change_status(int(uid), 0)
+                            (st.toast if ok else st.error)(
+                                msg, icon=":material/check_circle:" if ok else None
+                            )
+                            if ok:
+                                st.rerun()
+                    else:
+                        if st.button(
+                            "启用",
+                            key=f"adm_u_en_{uid}",
+                            type="primary",
+                            icon=":material/check_circle:",
+                            use_container_width=True,
+                        ):
+                            ok, msg = api.admin_change_status(int(uid), 1)
+                            (st.toast if ok else st.error)(
+                                msg, icon=":material/check_circle:" if ok else None
+                            )
+                            if ok:
+                                st.rerun()
+                with c_del:
+                    if is_self:
+                        st.button(
+                            "删除",
+                            key=f"adm_u_delself_{uid}",
+                            icon=":material/delete:",
+                            disabled=True,
+                            use_container_width=True,
+                            help="不能删除当前登录的管理员账号",
+                        )
+                    elif confirm_uid == uid:
+                        b1, b2 = st.columns(2)
+                        if b1.button(
+                            "确认",
+                            key=f"adm_u_delok_{uid}",
+                            type="primary",
+                            use_container_width=True,
+                        ):
+                            st.session_state.pop("adm_user_del_confirm", None)
+                            ok, msg = api.admin_user_delete(int(uid))
+                            (st.toast if ok else st.error)(
+                                msg, icon=":material/check_circle:" if ok else None
+                            )
+                            if ok:
+                                st.rerun()
+                        if b2.button(
+                            "取消",
+                            key=f"adm_u_delno_{uid}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.pop("adm_user_del_confirm", None)
+                            st.rerun()
+                    else:
+                        if st.button(
+                            "删除",
+                            key=f"adm_u_del_{uid}",
+                            icon=":material/delete:",
+                            use_container_width=True,
+                        ):
+                            st.session_state.adm_user_del_confirm = uid
+                            st.rerun()
     else:
         st.caption("无匹配用户")
     if (np := admin_pager("user", st.session_state.adm_user_page, total, 10)) is not None:
         st.session_state.adm_user_page = np
+        st.session_state.pop("adm_user_del_confirm", None)
         st.rerun()
 
     with st.expander(":material/person_add: 新增用户"):

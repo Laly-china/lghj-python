@@ -670,10 +670,27 @@ def agent_kb_delete(doc_id: int, user_id: int | str) -> bool:
 # ---------------- 管理端（userType=3） ----------------
 
 def admin_user_page(params: dict) -> tuple[list[dict], int]:
-    ok, data, _m = main_api("GET", "/api/admin/user", params=params)
+    """管理端用户分页（扩展端点：含 id/statusCode/nickName、支持 keyword、分页参数 current/size）。"""
+    ok, data, _m = main_api("GET", "/api/admin/user/page_ext", params=params)
     if not ok or not isinstance(data, dict):
         return [], 0
-    return data.get("list") or [], data.get("total") or 0   # /admin/user 独有 {list,total}
+    return data.get("list") or [], data.get("total") or 0
+
+
+def admin_user_delete(user_id: int) -> tuple[bool, str]:
+    """删除用户（逻辑删除 + 角色关联，按归属 id）。
+
+    原系统行为：经 /api/register 自助注册的用户无 user_role 行，后端先提交用户逻辑删除
+    再删角色关联抛 BusinessException(SYSTEM_ERROR)（全局处理器只返「系统内部异常」）。
+    若删除返回非 200，补查 GET /api/admin/user/{id} 确认用户是否确已逻辑删除。
+    """
+    ok, _d, msg = main_api("DELETE", f"/api/admin/user/{user_id}")
+    if ok:
+        return True, msg or "删除成功"
+    exists, _u, _m = main_api("GET", f"/api/admin/user/{user_id}")
+    if not exists:
+        return True, "用户已删除（自助注册账号无角色关联记录）"
+    return False, msg or "删除失败"
 
 
 def admin_page(path: str, params: dict) -> tuple[list[dict], int]:

@@ -41,6 +41,21 @@ def get_user_by_ids(
     return Result.success(page_result)
 
 
+@router.get("/api/admin/user/page_ext")
+def get_user_page_ext(
+    current: int = 1,
+    size: int = 10,
+    keyword: str | None = None,
+    db: Session = Depends(get_db),
+) -> Result:
+    """管理端用户扩展分页（本工程扩展：含 id/statusCode/nickName、支持 keyword 搜索、不返回密码）。
+
+    须声明在 /api/admin/user/{id} 之前，避免被路径参数抢占匹配。
+    """
+    page_result = user_manage_service.query_user_page_ext(db, current, size, keyword)
+    return Result.success(page_result)
+
+
 @router.post("/api/admin/user/add")
 def add_user(dto: UserDTO, db: Session = Depends(get_db)) -> Result:
     """新增用户接口（对应 addUser，@Valid 校验）。"""

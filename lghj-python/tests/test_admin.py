@@ -35,6 +35,44 @@ def test_user_page_uses_list_total(client: httpx.Client, admin: dict):
     assert vo["sex"] in ("男", "女", "未知状态", None)
 
 
+def test_user_page_ext_with_id_and_keyword(client: httpx.Client, admin: dict, user_a: dict, suffix: str):
+    """GET /api/admin/user/page_ext（扩展分页）：返回 id/statusCode、不回显密码、支持 keyword 与管理员鉴权。"""
+    # 普通用户禁止访问（/api/admin/** 拦截器自动保护）
+    r_deny = client.get(f"{MAIN}/api/admin/user/page_ext", headers=user_a["headers"])
+    assert r_deny.status_code in (200, 401, 403)
+    if r_deny.status_code == 200:
+        assert r_deny.json()["code"] != 200
+
+    # 管理员查全部（分页参数 current/size 生效）
+    r = client.get(f"{MAIN}/api/admin/user/page_ext",
+                   params={"current": 1, "size": 5}, headers=admin["headers"])
+    assert r.status_code == 200
+    body = r.json()
+    assert_result_ok(body)
+    page = body["data"]
+    assert page["total"] >= 1 and len(page["list"]) <= 5
+    vo = page["list"][0]
+    assert isinstance(vo.get("id"), int) and vo["id"] > 0, f"扩展 VO 必须含正整数 id: {vo}"
+    assert "password" not in vo, f"扩展 VO 不应回显明文密码: {vo}"
+    assert vo["statusCode"] in (0, 1) and vo["status"] in ("正常", "禁用")
+
+    # 按 keyword 精确筛到测试用户 user_a，并经 id 完成 禁用 → 启用 闭环
+    r_kw = client.get(f"{MAIN}/api/admin/user/page_ext",
+                      params={"current": 1, "size": 10, "keyword": user_a["username"]},
+                      headers=admin["headers"])
+    assert_result_ok(r_kw.json())
+    hits = r_kw.json()["data"]["list"]
+    assert any(u["id"] == user_a["id"] for u in hits), f"keyword 应命中 user_a: {hits}"
+
+    # 禁用再恢复启用（不破坏 user_a 后续测试）
+    r_dis = client.post(f"{MAIN}/api/admin/user/changeStatus/{user_a['id']}",
+                        params={"status": 0}, headers=admin["headers"])
+    assert_result_ok(r_dis.json())
+    r_en = client.post(f"{MAIN}/api/admin/user/changeStatus/{user_a['id']}",
+                       params={"status": 1}, headers=admin["headers"])
+    assert_result_ok(r_en.json())
+
+
 def test_user_add_update_changestatus_delete(client: httpx.Client, admin: dict, suffix: str,
                                              db_conn):
     """新增→按用户名查→改→启用/禁用→删（逻辑删除），全流程。"""

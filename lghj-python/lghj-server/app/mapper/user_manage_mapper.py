@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import func as sa_func
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.pojo.dto.user_manage_dtos import UserQueryDTO
@@ -59,6 +59,31 @@ def select_page_by_condition(
         .order_by(User.update_time.desc())
         .offset(offset)
         .limit(size)
+    )
+    records = list(db.execute(stmt).scalars().all())
+    total = int(
+        db.execute(select(sa_func.count()).select_from(User).where(*conditions)).scalar_one()
+    )
+    return records, total
+
+
+def select_page_by_keyword(
+    db: Session, current: int, size: int, keyword: str | None = None
+) -> tuple[list[User], int]:
+    """管理端用户扩展分页（本工程扩展）：支持用户名/昵称 keyword 模糊筛选，按 ID 倒序。"""
+    conditions = [User.is_deleted == 0]
+    if _has_text(keyword):
+        pat = f"%{keyword.strip()}%"  # type: ignore[union-attr]
+        conditions.append(or_(User.username.like(pat), User.nick_name.like(pat)))
+
+    page_size = max(1, min(size, 100))
+    offset = (max(1, current) - 1) * page_size
+    stmt = (
+        select(User)
+        .where(*conditions)
+        .order_by(User.update_time.desc(), User.id.desc())
+        .offset(offset)
+        .limit(page_size)
     )
     records = list(db.execute(stmt).scalars().all())
     total = int(

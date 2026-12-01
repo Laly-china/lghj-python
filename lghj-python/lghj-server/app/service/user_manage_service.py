@@ -25,7 +25,7 @@ from app.common.result import ErrorEnum
 from app.mapper import user_manage_mapper, user_role_mapper
 from app.pojo.dto.user_manage_dtos import UserDTO, UserUpdateDTO, UserQueryDTO
 from app.pojo.entity import User, UserRole
-from app.pojo.vo.user_vo import UserVO
+from app.pojo.vo.user_vo import UserPageExtVO, UserVO
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +123,40 @@ def query_user_page(db: Session, current: int, size: int, dto: UserQueryDTO | No
         "pageNum": max(1, current),
         "pageSize": page_size,
         "list": [_to_vo(user).model_dump() for user in users],
+    }
+
+
+def _to_ext_vo(user: User) -> UserPageExtVO:
+    """实体转扩展 VO（带 id/nickName/statusCode，不返回明文密码）。"""
+    return UserPageExtVO(
+        id=user.id,
+        username=user.username,
+        nickName=user.nick_name,
+        email=user.email,
+        phone=user.phone,
+        sex=_convert_sex(user.sex),
+        userType=_convert_user_type(user.user_type),
+        userTypeCode=user.user_type,
+        status=_convert_state(user.status),
+        statusCode=user.status,
+        createTime=_format_time(user.create_time),
+        updateTime=_format_time(user.update_time),
+    )
+
+
+def query_user_page_ext(
+    db: Session, current: int, size: int, keyword: str | None = None
+) -> dict:
+    """管理端用户扩展分页（本工程扩展，供前端启停/删除/搜索使用，不破坏原 UserVO 契约）。"""
+    page_size = max(1, min(size, 100))
+    users, total = user_manage_mapper.select_page_by_keyword(db, current, page_size, keyword)
+    total_page = (total + page_size - 1) // page_size
+    return {
+        "total": total,
+        "totalPage": total_page,
+        "pageNum": max(1, current),
+        "pageSize": page_size,
+        "list": [_to_ext_vo(user).model_dump() for user in users],
     }
 
 
