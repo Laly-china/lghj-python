@@ -55,8 +55,8 @@ event = st.dataframe(
 rows = event.selection.rows
 if rows:
     sel = df.iloc[rows[0]]
-    symbol = sel["symbol"]
-    st.session_state.current_symbol = symbol
+    # 统一写带前缀格式（个股页行情接口需要市场段）
+    st.session_state.current_symbol = api.normalize_symbol(str(sel["symbol"]))
     left, right = st.columns([1, 1])
     with left:
         if st.button("查看行情 →", icon=":material/candlestick_chart:", type="primary"):

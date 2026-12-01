@@ -38,8 +38,9 @@ def account_metrics() -> None:
 def _position_value() -> float:
     total = 0.0
     for p in api.positions():
-        market = "sh" if str(p.get("symbol", "")).startswith("6") else "sz"
-        q = api.get_quote(market, p.get("symbol", ""))
+        sym = api.normalize_symbol(str(p.get("symbol", "")))
+        market, code = api.split_symbol(sym)
+        q = api.get_quote(market, code)
         if q:
             total += float(q.get("price") or 0) * float(p.get("totalQuantity") or 0)
     return total
@@ -70,11 +71,14 @@ with left:
             "提交委托", type="primary", use_container_width=True, icon=":material/send:",
         )
     if submit:
-        if not symbol.strip():
-            st.error("请输入股票代码")
+        raw_sym = symbol.strip()
+        # 后端契约：6 位裸代码（带 sh/sz 前缀会查无此股）
+        code = api.split_symbol(api.normalize_symbol(raw_sym))[1]
+        if not (code.isdigit() and len(code) == 6):
+            st.error("请输入 6 位股票代码（可带 sh/sz 前缀）")
         else:
             ok, msg = api.place_order(
-                symbol.strip(), 1 if direction == "买入" else 2, float(price), int(quantity)
+                code, 1 if direction == "买入" else 2, float(price), int(quantity)
             )
             if ok:
                 st.success(msg)
@@ -113,8 +117,8 @@ with right:
             rows = []
             for p in pos:
                 sym = str(p.get("symbol", ""))
-                market = "sh" if sym.startswith("6") else "sz"
-                q = api.get_quote(market, sym)
+                market, code = api.split_symbol(api.normalize_symbol(sym))
+                q = api.get_quote(market, code)
                 price = float(q.get("price") or 0) if q else None
                 qty = float(p.get("totalQuantity") or 0)
                 cost = float(p.get("costPrice") or 0)
@@ -143,7 +147,7 @@ with right:
                 ),
                 ["price", "profitLoss"],
             )
-            st.dataframe(
+            event = st.dataframe(
                 styled, hide_index=True, width="stretch", key="trade_pos_rows",
                 on_select="rerun", selection_mode="single-row",
                 column_config={
@@ -157,10 +161,10 @@ with right:
                     "profitLoss": st.column_config.NumberColumn("浮动盈亏"),
                 },
             )
-            sel_rows = st.session_state.get("trade_pos_rows", {}).get("selection", {}).get("rows", []) if isinstance(st.session_state.get("trade_pos_rows"), dict) else []
+            sel_rows = event.selection.rows
             if sel_rows:
-                sym = df.iloc[sel_rows[0]]["symbol"]
-                st.session_state.current_symbol = ("sh" if sym.startswith("6") else "sz") + sym
+                sym = str(df.iloc[sel_rows[0]]["symbol"])
+                st.session_state.current_symbol = api.normalize_symbol(sym)
                 st.page_link("app_pages/个股-stock.py", label=f"查看 {sym} 行情 →", icon=":material/candlestick_chart:")
 
     if tab_ord.open:

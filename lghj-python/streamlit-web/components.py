@@ -103,7 +103,8 @@ def _f(v) -> str:
 def _vol(v) -> str:
     try:
         n = float(v)
-        return f"{n / 1e6:.2f}万手" if n >= 1e4 else f"{n:.0f}"
+        # volume 单位为手：≥1e4 手折算万手（÷1e4；此前误除 1e6，2026-12-01 修复）
+        return f"{n / 1e4:.2f}万手" if n >= 1e4 else f"{n:.0f}手"
     except (TypeError, ValueError):
         return "-"
 

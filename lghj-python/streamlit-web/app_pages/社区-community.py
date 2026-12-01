@@ -80,9 +80,12 @@ def comments_area(blog_id: int) -> None:
 
         def render_comment(c: dict, depth: int = 0) -> None:
             u = c.get("user") or {}
+            # 注：nickname 恒为 null 是原 Java BeanUtil 属性名不匹配的历史行为（忠实复现），
+            # 前端兜底显示用户 ID
+            who = u.get("nickname") or (f"用户{u['id']}" if u.get("id") else "游客")
             with st.container(border=depth > 0):
                 st.markdown(
-                    f"{'　' * depth}**{u.get('nickname') or u.get('id', '游客')}**　"
+                    f"{'　' * depth}**{who}**　"
                     f"<span style='color:#6B7280;font-size:11px'>{c.get('liked') or 0} 赞</span>",
                     unsafe_allow_html=True,
                 )

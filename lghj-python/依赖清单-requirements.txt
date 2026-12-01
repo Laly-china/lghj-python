@@ -1,6 +1,8 @@
 # 量股化金 Python 复现工程 - 依赖清单-requirements.txt
-# 与 venv（env/venv-虚拟环境）实际已装版本一致（pip list 核对于 2026-10-02）
-# 安装源建议：https://pypi.tuna.tsinghua.edu.cn/simple
+# 与 venv（env/venv-虚拟环境）实际已装版本一致（pip list 核对于 2026-12-01）
+# 安装源：本机用官方 PyPI（清华镜像在本机不通）；服务器用阿里镜像
+#   https://mirrors.aliyun.com/pypi/simple/（官方 CDN 在腾讯云为 0 B/s）
+# torch 用 CPU 版：pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 fastapi==0.142.2
 uvicorn==0.54.0
@@ -19,3 +21,6 @@ python-multipart==0.0.32
 litellm
 pytest==9.1.1
 torch
+streamlit==1.64.0     # 交易终端前端（8501；清单 2026-10-02 版曾漏列，2026-12-01 补）
+akshare==1.19.1       # 行情/资金流采集（8001；漏装曾致服务器 /minute /predict 全 500 半月）
+mcp==2.3.0            # litellm 带工具 completion 的依赖（缺它 LLM 真调一律 ModuleNotFoundError）

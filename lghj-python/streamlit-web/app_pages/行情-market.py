@@ -117,7 +117,7 @@ with st.container(horizontal=True, horizontal_alignment="left"):
             )
             rows = event.selection.rows
             if rows:
-                st.session_state.current_symbol = df.iloc[rows[0]]["symbol"]
+                st.session_state.current_symbol = api.normalize_symbol(str(df.iloc[rows[0]]["symbol"]))
                 st.switch_page("app_pages/个股-stock.py")
 
 
@@ -165,7 +165,7 @@ if st.session_state.get("token"):
         )
         rows = event.selection.rows
         if rows:
-            st.session_state.current_symbol = df.iloc[rows[0]]["symbol"]
+            st.session_state.current_symbol = api.normalize_symbol(str(df.iloc[rows[0]]["symbol"]))
             st.switch_page("app_pages/个股-stock.py")
 
 st.caption("提示：点击列表行进入个股详情（分时 / K线 / 预测 / 新闻）")
