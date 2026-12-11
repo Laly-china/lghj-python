@@ -2,7 +2,7 @@
 """main.py —— 「量股化金」AI 投顾终端（agent-web，NiceGUI，端口 8502）
 
 参考腾讯 Marvis 的界面结构（纯 Python 实现，UI 层基于 NiceGUI/Quasar）：
-- 左侧固定栏：品牌 → 新建对话 → 管家团队（7 个可单独对话的 Agent）→ 知识库 →
+- 左侧固定栏：品牌 → 新建对话 → 管家团队（队长 + 9 位专家，可单独对话）→ 知识库 →
   历史对话（可滑动）→ 底部固定账户卡片；
 - 主区默认「新建对话」：发问后实时显示思考过程（LLM 决策 / 工具调用 / 转交芯片，
   参考 ZCode 对话界面的可折叠工具芯片），右上角可折叠图标提示哪几个 Agent 正在干活，
@@ -31,8 +31,14 @@ AGENT_CARDS: dict[str, tuple[str, str, str]] = {
     "RiskAssessmentAgent": ("风控管家", "🛡️", "风险识别与仓位风控边界"),
     "PortfolioAdviceAgent": ("组合管家", "🧩", "配置建议·仓位纪律·观察清单"),
     "ComplianceDisclosureAgent": ("合规管家", "⚖️", "合规审查与免责声明"),
+    # ---- 立项扩展专家（申报书 8 类垂直投研 Agent 补齐）----
+    "SentimentAnalysisAgent": ("舆情管家", "📰", "新闻舆情·舆论倾向·市场情绪面"),
+    "EventAnalysisAgent": ("事件管家", "⚡", "新闻事件识别·利好利空·影响时效"),
+    "CapitalFlowAgent": ("资金管家", "💰", "主力资金·大中小单·资金面强弱"),
 }
 DEFAULT_AGENT = "investment-advisor"
+# 队长描述：专家数由卡片表推得，避免 8091 不可用时写死的数字过期
+SUPERVISOR_DESC = f"全局投顾 · 调度 {len(AGENT_CARDS) - 1} 位专家"
 
 # 轨迹事件芯片样式：emoji + 中文标签
 _EVENT_BADGES = {
@@ -202,7 +208,7 @@ def index() -> None:
 
                     def agent_row(agent_id: str) -> None:
                         card, icon, duty = _card(agent_id)
-                        desc = "全局投顾 · 调度 6 位专家" if agent_id == DEFAULT_AGENT else duty
+                        desc = SUPERVISOR_DESC if agent_id == DEFAULT_AGENT else duty
                         row = ui.row().classes(
                             "w-full items-center gap-2 px-2 py-1 rounded cursor-pointer hover:bg-[#1F262C]")
                         with row:
@@ -223,7 +229,8 @@ def index() -> None:
                     kb_col = ui.column().classes("w-full gap-1 px-1")
 
                     async def handle_kb_upload(e) -> None:
-                        ok, msg = await run.io_bound(api_client.kb_upload, uid, e.name, e.content)
+                        # NiceGUI 3.x：事件只带 e.file（FileUpload），需 await 读取内容
+                        ok, msg = await run.io_bound(api_client.kb_upload, uid, e.file.name, await e.file.read())
                         ui.notify(msg, type="positive" if ok else "negative")
                         refresh_kb()
 
@@ -259,7 +266,7 @@ def index() -> None:
                 header_icon = ui.label("👑")
                 with ui.column().classes("gap-0"):
                     header_name = ui.label("队长").classes("text-base font-bold")
-                    header_desc = ui.label("全局投顾 · 调度 6 位专家").classes("text-[11px] text-grey-6")
+                    header_desc = ui.label(SUPERVISOR_DESC).classes("text-[11px] text-grey-6")
             # 右上角：正在工作的 Agent（可折叠菜单，参考 ZCode 运行指示）
             work_btn = ui.button("空闲", icon="psychology") \
                 .props("flat dense no-caps size=sm color=grey-5").tooltip("正在工作的管家")
@@ -299,7 +306,7 @@ def index() -> None:
     def update_header() -> None:
         card, icon, duty = _card(st["agent"])
         if st["agent"] == DEFAULT_AGENT:
-            duty = "全局投顾 · 调度 6 位专家"
+            duty = SUPERVISOR_DESC
         header_icon.text = icon
         header_name.text = card
         header_desc.text = duty

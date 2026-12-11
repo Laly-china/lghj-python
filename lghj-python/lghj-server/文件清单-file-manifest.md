@@ -128,7 +128,7 @@
 | `login_service.py` | 登录（账号/明文密码/状态校验）与注册（对应 LoginServiceImpl；**明文密码为原系统行为**） |
 | `account_service.py` | 模拟账户：创建（初始 20 万、version=1）/查询/持仓（对应 AccountServiceImpl） |
 | `stock_search_service.py` | 股票搜索（MySQL LIKE 替代 ES，返回 StockDoc，对应 StockSearchServiceImpl.search） |
-| `real_time_stock_service.py` | 实时行情（腾讯 ~ 分割，字段 1/2/3/4/5/6/31/32）、历史K线（新浪 scale=240/1200/7200 + 腾讯 day/week/month 降级，Redis 24h）、东方财富新闻 JSONP、分时（调 8001 预测服务 + 锁防击穿）（对应 RealTimeStockServiceImpl 全部方法） |
+| `real_time_stock_service.py` | 实时行情（腾讯 ~ 分割，字段 1/2/3/4/5/6/31/32）、历史K线（新浪 scale=240/1200/7200 + 腾讯 day/week/month 降级，Redis 24h）、东方财富新闻 JSONP、分时（调 8001 预测服务 + 锁防击穿）（对应 RealTimeStockServiceImpl 全部方法）。**本工程新增 `resolve_quote_market`**：裸代码→腾讯市场前缀（92/4/8 开头 bj，6/9 开头 sh，其余 sz），撮合引擎取价用，规则与 streamlit-web `normalize_symbol` 一致 |
 | `stock_service.py` | Excel 导入：列解析/代码归一化/市场类型判定/日期解析/100 条分批入库（对应 StockServiceImpl.importStockBasic + listener/StockExcelListener） |
 | `user_stock_follow_service.py` | 自选股增删查：Redis Set `user:stock:follow:{userId}` 与 DB 双写、列表带行情（对应 UserStockFollowServiceImpl） |
 | `user_model_config_service.py` | **扩展（非原 Java）**：多模型配置业务——列表（api_key 打码 `前2****后4`）、按名称 upsert 保存（新建默认非激活）、删除、激活（先清同用户其它激活位）、`get_active_plain`（明文 key，仅供 internal API） |
@@ -145,7 +145,7 @@
 | `trade/trade_direction_router.py` | 方向路由：1→买、2→卖，未支持方向抛异常（对应 service/trade/TradeDirectionRouter.java） |
 | `trade/trade_deal_executor.py` | 成交执行器：成交前校验→插入 trade_deal（DEAL+UUID前16位）→累计已成交/状态 3 或 2（全成时移出订单簿）→结算（对应 service/trade/TradeDealExecutor.java） |
 | `trade/trade_account_operator.py` | 交易账户操作：账户/持仓读取、**乐观锁更新（UPDATE ... WHERE version=? AND is_deleted=0，检查影响行数，0 行抛 50004/50003）**、持仓逻辑删除、orderAmount=价格×手数×100（对应 service/trade/TradeAccountOperator.java；getAccount 改按 user_id 列查询，见报告偏差说明） |
-| `trade/trade_service.py` | 交易核心服务：createOrder（冻结→落库→入撮合队列）、processOrder 撮合回调（trade:lock:{userId}:{symbol} 分布式锁 wait5s/lease30s→拉现价→可成交则执行否则挂订单簿）、cancelOrder（校验归属/状态→锁内 status=4+cancelTime→移出订单簿→release 退冻结）、订单/成交查询（对应 ITradeService + TradeServiceImpl；模块底部完成队列/订单簿处理器装配，对应 @PostConstruct init） |
+| `trade/trade_service.py` | 交易核心服务：createOrder（冻结→落库→入撮合队列）、processOrder 撮合回调（trade:lock:{userId}:{symbol} 分布式锁 wait5s/lease30s→拉现价→可成交则执行否则挂订单簿）、cancelOrder（校验归属/状态→锁内 status=4+cancelTime→移出订单簿→release 退冻结）、订单/成交查询（对应 ITradeService + TradeServiceImpl；模块底部完成队列/订单簿处理器装配，对应 @PostConstruct init）。**与原 Java 的有意偏差（2026-12-09）**：取现价的市场判定走 `resolve_quote_market`（原实现仅 60 开头为上海，科创板 688 / 北交所代码取不到行情）；行情不可用或现价非正数时返回 None 挂单等待，**不再兜底 10.00 成交**（原 `DEFAULT_PRICE` 已移除） |
 
 ## app/controller/ 路由层（main.py 自动发现，新增文件无需改 main.py）
 
@@ -181,5 +181,5 @@
 | 英文文件 | 中文职责说明 |
 | ---- | ---- |
 | `__init__.py` | **任务生命周期入口（任务B 填充）**：start() 在启动钩子中绑定事件循环→执行订单恢复→启动 3 秒行情调度；stop() 在关闭钩子中取消调度循环并优雅关闭全部撮合队列（对应 Spring 容器托管 + @PreDestroy） |
-| `market_data_scheduler_task.py` | **行情调度任务（任务B）**：每 3 秒遍历订单簿活跃 symbol（60 开头=sh 其余=sz，照抄原判定）拉腾讯实时行情→HybridOrderBook.processMarketData 触发撮合；单 symbol 失败不影响其他（对应 task/MarketDataSchedulerTask.java @Scheduled(fixedRate=3000)） |
+| `market_data_scheduler_task.py` | **行情调度任务（任务B）**：每 3 秒遍历订单簿活跃 symbol，按 `resolve_quote_market` 判定市场（2026-12-09 修正：原「60 开头=sh 其余=sz」会让科创板 / 北交所代码取不到行情）拉腾讯实时行情→现价 >0 时调 HybridOrderBook.processMarketData 触发撮合；单 symbol 失败不影响其他（对应 task/MarketDataSchedulerTask.java @Scheduled(fixedRate=3000)） |
 | `order_recovery_task.py` | **订单恢复任务（任务B）**：启动时查询状态 1（待定）/2（部分完成）的未完成订单→逐单重新提交撮合队列→由 processTrade 重建进程内订单簿并恢复行情驱动；快照持久化方法按原 TODO 空实现仅保留日志语义（对应 task/OrderRecoveryTask.java @PostConstruct + @Scheduled(cron)） |

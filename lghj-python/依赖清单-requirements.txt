@@ -24,3 +24,5 @@ torch
 streamlit==1.64.0     # 交易终端前端（8501；清单 2026-10-02 版曾漏列，2026-12-01 补）
 akshare==1.19.1       # 行情/资金流采集（8001；漏装曾致服务器 /minute /predict 全 500 半月）
 mcp==2.3.0            # litellm 带工具 completion 的依赖（缺它 LLM 真调一律 ModuleNotFoundError）
+PyYAML==6.0.3         # 8091 装配 yml 解析（此前只在 ai-agent-server 子目录清单里，2026-12-09 补）
+nicegui==3.17.1       # AI 投顾终端 agent-web（8502，仅本机访问；服务器不部署该服务）

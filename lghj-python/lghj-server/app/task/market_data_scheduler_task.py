@@ -9,8 +9,9 @@
 
 处理流程（照抄原实现）：
 1. 取 HybridOrderBook 的活跃 symbol 集合（空则跳过）；
-2. 逐 symbol 判定市场（60 开头=sh，其余=sz，照抄原判定逻辑）并拉取腾讯实时行情；
-3. 行情价格有效时调用 HybridOrderBook.processMarketData 触发撮合（弹出可成交订单，
+2. 逐 symbol 判定市场并拉取腾讯实时行情（市场判定走 resolve_quote_market；
+   原实现仅 60 开头=sh、其余=sz，科创板 688 与北交所代码取不到行情，2026-12-09 修正）；
+3. 行情价格有效（>0）时调用 HybridOrderBook.processMarketData 触发撮合（弹出可成交订单，
    经每 symbol 撮合队列串行执行成交）；
 4. 单个 symbol 失败仅记日志，不影响其他 symbol（对应原 per-symbol try/catch）。
 """
@@ -21,7 +22,7 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from app.service.real_time_stock_service import get_real_time_quote
+from app.service.real_time_stock_service import get_real_time_quote, resolve_quote_market
 from app.utils.hybrid_order_book import hybrid_order_book
 
 logger = logging.getLogger(__name__)
@@ -51,8 +52,7 @@ async def update_market_data() -> None:
 
     for symbol in active_symbols:
         try:
-            # 市场判定照抄原实现：60 开头视为上海（sh），其余一律深圳（sz）
-            market = "sh" if symbol.startswith("60") else "sz"
+            market = resolve_quote_market(symbol)
             quote = await get_real_time_quote(market, symbol)
             if quote is None:
                 continue
@@ -64,7 +64,8 @@ async def update_market_data() -> None:
                 except Exception:  # noqa: BLE001 对应原价格类型转换的防御
                     current_price = None
 
-            if current_price is not None:
+            # 现价非正数视为无效行情，不触发撮合（与 TradeService._get_current_stock_price 同口径）
+            if current_price is not None and current_price > 0:
                 # 撮合动作（内存堆 + 可能的 Redis 冷热迁移）放入线程池，避免阻塞事件循环
                 await asyncio.to_thread(hybrid_order_book.process_market_data, symbol, current_price)
         except Exception:  # noqa: BLE001 对应原 per-symbol catch：单个失败不影响其他

@@ -66,6 +66,20 @@ def _safe_get(fields: list[str], index: int, default: str = "") -> str:
 
 # ====================== 实时行情（腾讯 qt.gtimg.cn） ======================
 
+def resolve_quote_market(symbol: str) -> str:
+    """裸 6 位交易代码 → 腾讯行情市场前缀（sh / sz / bj）。
+
+    撮合引擎（下单取价 + 3 秒行情调度）共用；规则与 streamlit-web api.normalize_symbol
+    一致：92 开头与 4/8 开头为北交所，6/9 开头为沪市（含科创板 688），其余深市。
+    """
+    code = (symbol or "").strip().lower()
+    if code.startswith("92") or code[:1] in ("4", "8"):
+        return "bj"
+    if code[:1] in ("6", "9"):
+        return "sh"
+    return "sz"
+
+
 async def get_real_time_quote(market: str | None, code: str | None) -> dict[str, Any] | None:
     """获取股票实时行情（对应 getRealTimeQuote）。
 
