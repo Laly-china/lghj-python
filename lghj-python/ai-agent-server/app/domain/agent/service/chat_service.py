@@ -7,13 +7,15 @@
 核心功能（逻辑与文案严格照抄原 Java）：
 - 查询已装配的智能体配置列表
 - 创建会话（userId -> sessionId 内存 Map 复用，线程安全）
-- 阻塞式对话 / 流式对话（事件流）
+- 阻塞式对话 / 流式对话（事件流）/ 过程事件流（逐字输出 + 执行过程可视化）
 - 自动注入用户交易画像上下文（仅 investment-advisor；上限 6000 字符，超出截断）
 """
 
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 from collections.abc import Iterator
 
 from app.domain.agent.adapter.model.entity import ChatCommandEntity
@@ -25,6 +27,21 @@ from app.types.app_exception import AppException
 from app.types.response_code import ResponseCode
 
 logger = logging.getLogger(__name__)
+
+# 过程事件流空闲多久发一次 ping（秒）：模型首字延迟/耗时工具期间保持连接不断
+_EVENT_IDLE_SECONDS = 15.0
+# run_start 过程事件里原始提问的截断长度（对齐 runtime 轨迹的提问摘要长度）
+_QUESTION_CLIP = 100
+
+
+def _error_message(exc: Exception) -> str:
+    """执行失败时对外给出的原因：业务异常用其文案，其余按统一「未知失败」。"""
+    if isinstance(exc, AppException):
+        try:
+            return exc.info or ResponseCode(exc.code).info
+        except ValueError:  # noqa: BLE001 —— 非标准 code 时只能给统一文案
+            return ResponseCode.UN_ERROR.info
+    return ResponseCode.UN_ERROR.info
 
 
 class ChatService:
@@ -160,6 +177,75 @@ class ChatService:
 
         # 直接返回流，不阻塞，前端实时接收
         return _persisting(runner.run_async(user_id or "", session_id or "", user_msg))
+
+    def handle_message_events(
+        self, agent_id: str | None, user_id: str | None, session_id: str | None, message: str | None
+    ) -> Iterator[dict]:
+        """过程事件流（本工程扩展）：按发生顺序逐条产出一次对话的过程事件。
+
+        每条事件为 dict，type 取值：
+        - run_start / llm_start / llm_delta / llm_end / tool_start / tool_end / transfer
+          —— 执行过程，动作发生时即给出（见 runtime.PROCESS_*；未收尾的动作即「正在进行」）；
+        - text —— 某位智能体的一段最终文本（streamed=True 表示此前已由 llm_delta 逐字给出）；
+        - done —— 正常结束（历史已落库），带 content（完整回答）与 trace（本轮轨迹）；
+        - error —— 执行失败，带 message；ping —— 空闲保活（长时间无事件时保持连接）。
+
+        智能体在独立线程内运行：模型调用是阻塞的，只有把它与「取事件」解耦，
+        增量文本才能在调用进行中被取走。
+        """
+        register_vo = self._factory.get_ai_agent_register_vo(agent_id or "")
+        if register_vo is None:
+            raise AppException(ResponseCode.E0001.value, ResponseCode.E0001.info)
+
+        runner: InMemoryRunner = register_vo.runner
+        trace_start = self._trace_start_len(register_vo, user_id or "", session_id or "")
+        user_msg = Content.from_text(self._build_user_context_message(agent_id or "", user_id or "", message or ""))
+
+        events: queue.Queue = queue.Queue()
+        # 消费方停止取事件（客户端断开）后置 False：之后的事件直接丢弃，避免无人消费时无限堆积
+        consuming = [True]
+
+        def _sink(event: dict) -> None:
+            if not consuming[0]:
+                return
+            if event.get("type") == "run_start":
+                # 运行时只知道拼好上下文的用户消息；对外给原始提问（轨迹图「提问」标记用）
+                event = {**event, "name": (message or "")[:_QUESTION_CLIP]}
+            events.put(event)
+
+        def _run() -> None:
+            outputs: list[str] = []
+            try:
+                for event in runner.run_async(user_id or "", session_id or "", user_msg, sink=_sink):
+                    text = event.stringify_content()
+                    if text:
+                        outputs.append(text)
+                        _sink({"type": "text", "agent": event.author, "text": text, "streamed": event.streamed})
+                content = "\n".join(outputs)
+                # 与阻塞 / 文本流路径相同的落库语义（存储失败仅告警，不阻断）
+                self._persist_turn(register_vo, user_id, session_id, message or "", content, trace_start)
+                _sink({
+                    "type": "done",
+                    "content": content,
+                    "trace": self._trace_slice(register_vo, user_id or "", session_id or "", trace_start),
+                })
+            except Exception as exc:  # noqa: BLE001 —— 失败以 error 事件收尾，详细原因写日志
+                logger.error("agent events run failed", exc_info=True)
+                _sink({"type": "error", "message": _error_message(exc)})
+
+        threading.Thread(target=_run, name="agent-events", daemon=True).start()
+        try:
+            while True:
+                try:
+                    event = events.get(timeout=_EVENT_IDLE_SECONDS)
+                except queue.Empty:
+                    yield {"type": "ping"}
+                    continue
+                yield event
+                if event["type"] in ("done", "error"):
+                    return
+        finally:
+            consuming[0] = False
 
     def handle_message_command(self, command: ChatCommandEntity) -> list[str]:
         """复杂消息处理：文本 + 文件 + 内联数据（对齐原 Java handleMessage(ChatCommandEntity)）。"""

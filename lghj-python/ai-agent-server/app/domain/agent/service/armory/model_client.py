@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,9 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 # LLM 请求超时秒数（对齐前端 chat 接口 180s 超时预算，留出工具往返余量）
 _LLM_TIMEOUT_SECONDS = 180.0
+
+# 增量回调：on_delta(kind, text)。kind 取 "text"（正文增量）或 "reasoning"（推理模型的思考增量）
+DeltaCallback = Callable[[str, str], None]
 
 
 class LiteLlmClient:
@@ -48,8 +52,13 @@ class LiteLlmClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         user_id: str | None = None,  # 对齐 RoutingLlmClient 协议；单客户端实现忽略该参数
+        on_delta: DeltaCallback | None = None,
     ) -> dict[str, Any]:
-        """阻塞补全，返回 OpenAI assistant 消息 dict（可能含 tool_calls）。"""
+        """补全，返回 OpenAI assistant 消息 dict（可能含 tool_calls）。
+
+        on_delta 为空：阻塞补全；给了回调：流式补全，边收边回调增量（本工程扩展）。
+        两条路径返回的消息 dict 形状一致。
+        """
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
@@ -61,16 +70,91 @@ class LiteLlmClient:
         if tools:
             kwargs["tools"] = tools
         try:
-            response = self._litellm.completion(**kwargs)
+            if on_delta is None:
+                response = self._litellm.completion(**kwargs)
+                return _message_to_dict(response.choices[0].message)  # type: ignore[attr-defined]
+            return self._chat_streaming(kwargs, on_delta)
         except Exception:
             logger.warning("llm completion failed, model=%s api_base=%s", self._model, self._api_base, exc_info=True)
             raise
-        message = response.choices[0].message  # type: ignore[attr-defined]
-        return _message_to_dict(message)
+
+    def _chat_streaming(self, kwargs: dict[str, Any], on_delta: DeltaCallback) -> dict[str, Any]:
+        """流式补全：把分片拼回与非流式一致的 assistant 消息 dict。
+
+        首个分片到达前失败则回落阻塞补全（个别 OpenAI 兼容网关不支持 stream）；
+        已经回调过增量后不再回落——文本已推给调用方，重来会看到重复内容。
+        """
+        emitted = False
+
+        def _emit(kind: str, text: str) -> None:
+            nonlocal emitted
+            emitted = True
+            on_delta(kind, text)
+
+        content_parts: list[str] = []
+        tool_calls: dict[int, dict[str, str]] = {}  # index -> {id, name, arguments}（分片按 index 续接）
+        stream: Any = None
+        fallback = False
+        try:
+            stream = self._litellm.completion(stream=True, **kwargs)
+            for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = choices[0].delta
+                reasoning = getattr(delta, "reasoning_content", None)
+                if isinstance(reasoning, str) and reasoning:
+                    _emit("reasoning", reasoning)
+                text = getattr(delta, "content", None)
+                if isinstance(text, str) and text:
+                    content_parts.append(text)
+                    _emit("text", text)
+                for tc in getattr(delta, "tool_calls", None) or []:
+                    slot = tool_calls.setdefault(getattr(tc, "index", None) or 0,
+                                                 {"id": "", "name": "", "arguments": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        slot["name"] += getattr(fn, "name", None) or ""
+                        slot["arguments"] += getattr(fn, "arguments", None) or ""
+        except Exception:
+            _close_quietly(stream)
+            if emitted:
+                raise
+            fallback = True
+            logger.warning(
+                "llm streaming unavailable, fallback to blocking, model=%s", self._model, exc_info=True
+            )
+        if fallback:
+            response = self._litellm.completion(**kwargs)
+            return _message_to_dict(response.choices[0].message)  # type: ignore[attr-defined]
+
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
+        if tool_calls:
+            msg["tool_calls"] = [
+                {
+                    "id": slot["id"],
+                    "type": "function",
+                    "function": {"name": slot["name"], "arguments": slot["arguments"] or "{}"},
+                }
+                for _idx, slot in sorted(tool_calls.items())
+            ]
+        return msg
 
     @property
     def api_base(self) -> str:
         return self._api_base
+
+
+def _close_quietly(stream: Any) -> None:
+    """释放流式响应（失败路径上尽力而为，不掩盖原始异常）。"""
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _derive_api_base(base_url: str, completions_path: str) -> str:
@@ -113,12 +197,13 @@ class RoutingLlmClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         user_id: str | None = None,
+        on_delta: DeltaCallback | None = None,
     ) -> dict[str, Any]:
         """按 user_id 路由补全（无 user_id/无配置/异常 → 默认客户端）。"""
         client = self._resolve(user_id) if user_id else None
         if client is None:
             client = self._default
-        return client.chat(messages, tools, user_id=user_id)
+        return client.chat(messages, tools, user_id=user_id, on_delta=on_delta)
 
     def _resolve(self, user_id: str | None) -> LiteLlmClient | None:
         """解析该用户当前应使用的客户端；无配置返回 None（回落默认）。"""

@@ -17,6 +17,9 @@
 本工程扩展（原 Java 无）：会话内记录执行轨迹 trace（run_start / llm_call /
 transfer / tool / agent_text 五种事件），供 Agent 流程可视化接口查询；
 打点只做记录，不影响原有对话行为。
+另有过程事件（sink 回调，见 EventSink）：模型/技能/工具/转交的开始与结束、
+增量文本，按发生顺序即时推给调用方，供流式输出与思考过程可视化；
+不传 sink 时行为与原先完全一致（模型走阻塞补全）。
 """
 
 from __future__ import annotations
@@ -70,10 +73,15 @@ class Content:
 
 @dataclass
 class Event:
-    """智能体事件（对应 com.google.adk.events.Event）。"""
+    """智能体事件（对应 com.google.adk.events.Event）。
+
+    streamed：本段文本是否已经由模型增量回调逐字推送过（text 事件之前的
+    llm_delta 过程事件）——文本流消费方据此决定是否还要整段输出，避免重复。
+    """
 
     author: str
     content: Content | None = None
+    streamed: bool = False
 
     def stringify_content(self) -> str:
         """对齐 ADK Event.stringifyContent()：拼接内容中的所有 text part；无内容返回空串。"""
@@ -97,6 +105,53 @@ class Session:
     state: dict[str, str] = field(default_factory=dict)
     # 执行轨迹（本工程扩展）：按发生顺序追加的事件列表，随会话内存存续
     trace: list[dict[str, Any]] = field(default_factory=list)
+
+
+# ====================== 过程事件（本工程扩展：流式输出与思考过程可视化） ======================
+
+# 过程事件类型。与 trace 的五种事件互补：trace 是事后查询的记录，过程事件在
+# 动作发生的当下推送（工具是先报「开始」、执行完再报「结束」），并携带模型增量文本。
+PROCESS_RUN_START = "run_start"      # 一次提问开始（name = 提问摘要）
+PROCESS_LLM_START = "llm_start"      # 某位智能体的一次模型调用开始
+PROCESS_LLM_DELTA = "llm_delta"      # 模型增量（kind=text 正文 / reasoning 思考，text = 增量文本）
+PROCESS_LLM_END = "llm_end"          # 模型调用结束（result = 调用工具/输出文本，durationMs）
+PROCESS_TOOL_START = "tool_start"    # 工具/技能开始执行（name, args）
+PROCESS_TOOL_END = "tool_end"        # 工具/技能执行结束（name, args, result, durationMs）
+PROCESS_TRANSFER = "transfer"        # 控制权转交专家（name = 目标专家）
+
+# 过程事件接收回调：入参为事件 dict（字段与 trace 事件同形：type/agent/ts/name/args/result/durationMs）
+EventSink = Callable[[dict[str, Any]], None]
+
+
+def _emit(sink: EventSink | None, event_type: str, agent: str, with_ts: bool = True, **data: Any) -> None:
+    """向调用方推送一条过程事件；未提供 sink 时为空操作。"""
+    if sink is None:
+        return
+    event: dict[str, Any] = {"type": event_type, "agent": agent, **data}
+    if with_ts:
+        event["ts"] = round(time.time(), 3)
+    try:
+        sink(event)
+    except Exception:  # noqa: BLE001 —— 过程推送只做展示，不得影响对话本身
+        logger.debug("emit process event failed: %s", event_type, exc_info=True)
+
+
+def _delta_emitter(
+    sink: EventSink | None, agent_name: str, streamed_chars: list[int]
+) -> Callable[[str, str], None] | None:
+    """构造模型增量回调：正文/思考增量转推 sink，并累计已推送的正文长度。
+
+    无 sink 时返回 None（模型保持阻塞补全，不产生流式开销）。
+    """
+    if sink is None:
+        return None
+
+    def on_delta(kind: str, text: str) -> None:
+        if kind == "text":
+            streamed_chars[0] += len(text)
+        _emit(sink, PROCESS_LLM_DELTA, agent_name, with_ts=False, kind=kind, text=text)
+
+    return on_delta
 
 
 # ====================== 执行轨迹打点（本工程扩展：Agent 流程可视化） ======================
@@ -200,6 +255,8 @@ class LlmClient(Protocol):
 
     user_id 为扩展可选参数（多模型选择：RoutingLlmClient 按用户路由提供商；
     单租户实现可忽略该参数）。
+    on_delta 为扩展可选参数：给了回调即流式补全（边收边回调增量），
+    返回值与阻塞补全一致。
     """
 
     def chat(
@@ -207,6 +264,7 @@ class LlmClient(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         user_id: str | None = None,
+        on_delta: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
         """阻塞式补全，返回 OpenAI assistant 消息 dict（含可能的 tool_calls）。"""
         ...
@@ -224,9 +282,10 @@ class ChatModel:
         messages: list[dict[str, Any]],
         extra_tools: list[dict[str, Any]] | None = None,
         user_id: str | None = None,
+        on_delta: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
         schemas = self.tool_schemas() + (extra_tools or [])
-        return self.client.chat(messages, schemas or None, user_id=user_id)
+        return self.client.chat(messages, schemas or None, user_id=user_id, on_delta=on_delta)
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         return [t.to_openai_schema() for t in self.tools]
@@ -291,39 +350,49 @@ class InMemoryRunner:
 
     # ---- 对外主入口（对应 Java runner.runAsync(userId, sessionId, content)，Python 为同步生成器）----
 
-    def run_async(self, user_id: str, session_id: str, content: Content) -> Iterator[Event]:
-        """运行一次对话：追加用户消息，产出事件流（生成器）。"""
+    def run_async(
+        self, user_id: str, session_id: str, content: Content, sink: EventSink | None = None
+    ) -> Iterator[Event]:
+        """运行一次对话：追加用户消息，产出事件流（生成器）。
+
+        sink：过程事件接收回调（可选）；传入后模型走流式补全，过程事件即时推送。
+        """
         session = self.session_service.get_or_create(self.app_name, user_id, session_id)
         user_text = content.stringify()
         session.messages.append({"role": "user", "content": user_text})
         # 轨迹：本次提问的边界标记（可视化前端据此切分"本次运行"的片段）
         _append_trace(session, "run_start", self.agent.name, name=_clip_text(user_text or "", 100))
-        yield from self._run_agent(self.agent, session, depth=0)
+        _emit(sink, PROCESS_RUN_START, self.agent.name, name=_clip_text(user_text or "", 100))
+        yield from self._run_agent(self.agent, session, depth=0, sink=sink)
 
     # ---- 内部编排 ----
 
-    def _run_agent(self, agent: BaseAgent, session: Session, depth: int) -> Iterator[Event]:
+    def _run_agent(
+        self, agent: BaseAgent, session: Session, depth: int, sink: EventSink | None = None
+    ) -> Iterator[Event]:
         """按智能体类型分发执行（对应 ADK AutoFlow 的运行规则）。"""
         if depth > MAX_TOOL_ROUNDS:
             logger.warning("agent nesting depth exceeded, stop. agent=%s", agent.name)
             return
         if isinstance(agent, LlmAgent):
-            yield from self._run_llm_agent(agent, session, depth)
+            yield from self._run_llm_agent(agent, session, depth, sink)
         elif isinstance(agent, SequentialAgent):
             for sub in agent.sub_agents:
-                yield from self._run_agent(sub, session, depth + 1)
+                yield from self._run_agent(sub, session, depth + 1, sink)
         elif isinstance(agent, ParallelAgent):
             # ADK 并行执行；为保证会话消息顺序一致，此处按顺序执行（偏差见交付报告）
             for sub in agent.sub_agents:
-                yield from self._run_agent(sub, session, depth + 1)
+                yield from self._run_agent(sub, session, depth + 1, sink)
         elif isinstance(agent, LoopAgent):
             for _ in range(max(1, agent.max_iterations)):
                 for sub in agent.sub_agents:
-                    yield from self._run_agent(sub, session, depth + 1)
+                    yield from self._run_agent(sub, session, depth + 1, sink)
         else:
             logger.warning("unsupported agent type: %s", type(agent).__name__)
 
-    def _run_llm_agent(self, agent: LlmAgent, session: Session, depth: int) -> Iterator[Event]:
+    def _run_llm_agent(
+        self, agent: LlmAgent, session: Session, depth: int, sink: EventSink | None = None
+    ) -> Iterator[Event]:
         """运行一个 LlmAgent：模型补全 -> 工具/转交循环 -> 文本事件。"""
         if agent.model is None:
             logger.warning("agent %s has no chat model, skip", agent.name)
@@ -333,17 +402,21 @@ class InMemoryRunner:
             messages = self._build_messages(agent, session)
             # 有直接子智能体时挂载 transfer_to_agent（对齐 ADK sub_agents 自动转交能力）
             extra_tools = [transfer_tool().to_openai_schema()] if agent.sub_agents else None
+            # 过程事件：本次模型调用开始；有 sink 时走流式补全，增量文本逐字推送
+            streamed_chars = [0]
+            _emit(sink, PROCESS_LLM_START, agent.name)
             started_at = time.perf_counter()
-            assistant_msg = agent.model.chat(messages, extra_tools, user_id=session.user_id)
+            assistant_msg = agent.model.chat(
+                messages, extra_tools, user_id=session.user_id,
+                on_delta=_delta_emitter(sink, agent.name, streamed_chars),
+            )
             llm_duration_ms = int((time.perf_counter() - started_at) * 1000)
 
             calls = _extract_tool_calls(assistant_msg)
             # 轨迹：本轮 LLM 决策（决定调用哪些工具 / 直接输出文本）及耗时
-            _append_trace(
-                session, "llm_call", agent.name,
-                result=("调用工具: " + ", ".join(c["name"] for c in calls)) if calls else "输出文本",
-                duration_ms=llm_duration_ms,
-            )
+            llm_result = ("调用工具: " + ", ".join(c["name"] for c in calls)) if calls else "输出文本"
+            _append_trace(session, "llm_call", agent.name, result=llm_result, duration_ms=llm_duration_ms)
+            _emit(sink, PROCESS_LLM_END, agent.name, result=llm_result, durationMs=llm_duration_ms)
             session.messages.append(assistant_msg)
 
             if not calls:
@@ -352,7 +425,11 @@ class InMemoryRunner:
                     if agent.output_key:
                         session.state[agent.output_key] = text
                     _append_trace(session, "agent_text", agent.name, result=_clip_text(text, _TRACE_TEXT_CLIP))
-                    yield Event(author=agent.name, content=Content(role="model", parts=[Part(text=text)]))
+                    yield Event(
+                        author=agent.name,
+                        content=Content(role="model", parts=[Part(text=text)]),
+                        streamed=streamed_chars[0] > 0,
+                    )
                 return
 
             # OpenAI 协议要求 assistant(tool_calls) 之后必须紧跟每条 tool_call_id 的应答。
@@ -366,6 +443,8 @@ class InMemoryRunner:
                     transfers.append((call, len(session.messages) + len(tool_messages) - 1))
                 else:
                     tool = agent.model.find_tool(call["name"])
+                    # 过程事件：工具/技能开始执行（耗时工具由此刻起在轨迹上可见）
+                    _emit(sink, PROCESS_TOOL_START, agent.name, name=call["name"], args=call["arguments"])
                     tool_started_at = time.perf_counter()
                     if tool is None or tool.handler is None:
                         payload: Any = {"success": False, "message": f"未注册的工具: {call['name']}"}
@@ -375,11 +454,16 @@ class InMemoryRunner:
                         except Exception as exc:  # noqa: BLE001 工具异常降级为失败结果，避免中断对话
                             logger.warning("tool %s execute failed", call["name"], exc_info=True)
                             payload = {"success": False, "message": f"工具执行失败: {exc}"}
+                    tool_duration_ms = int((time.perf_counter() - tool_started_at) * 1000)
+                    tool_summary = _summarize_payload(payload)
                     # 轨迹：一次完整工具调用（入参原样 + 结果摘要 + 耗时）
                     _append_trace(
                         session, "tool", agent.name, name=call["name"],
-                        args=call["arguments"], result=_summarize_payload(payload),
-                        duration_ms=int((time.perf_counter() - tool_started_at) * 1000),
+                        args=call["arguments"], result=tool_summary, duration_ms=tool_duration_ms,
+                    )
+                    _emit(
+                        sink, PROCESS_TOOL_END, agent.name, name=call["name"],
+                        args=call["arguments"], result=tool_summary, durationMs=tool_duration_ms,
                     )
                     tool_messages.append(_tool_message(call["id"], payload))
             session.messages.extend(tool_messages)
@@ -388,6 +472,7 @@ class InMemoryRunner:
                 target_name = str(call["arguments"].get("agent_name") or "")
                 # 轨迹：Supervisor 把控制权转交给目标专家
                 _append_trace(session, "transfer", agent.name, name=target_name)
+                _emit(sink, PROCESS_TRANSFER, agent.name, name=target_name)
                 sub = self._find_sub_agent(agent, target_name)
                 if sub is None:
                     session.messages[placeholder_idx]["content"] = json.dumps(
@@ -398,7 +483,7 @@ class InMemoryRunner:
                 # 递归运行子智能体（此时父级应答已齐全，子智能体请求合法），事件透出；
                 # 子智能体最后文本回填到占位应答，作为工具结果供父级下一轮决策
                 last_text = ""
-                for event in self._run_agent(sub, session, depth + 1):
+                for event in self._run_agent(sub, session, depth + 1, sink):
                     text = event.stringify_content()
                     if text:
                         last_text = text

@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
@@ -500,6 +502,98 @@ def agent_chat(agent_id: str, user_id: int, session_id: str, message: str) -> tu
     if ok and isinstance(data, dict):
         return True, data.get("content") or ""
     return False, info or "智能体暂不可用"
+
+
+# 8091 版本过旧（没有 /api/v1/chat_events）时 agent_chat_events 返回的标记，调用方据此回落
+EVENTS_UNSUPPORTED = "__events_unsupported__"
+
+
+def iter_sse_frames(resp: httpx.Response) -> Iterator[dict[str, Any]]:
+    """把 SSE 响应逐帧解析为 dict：event:/data: 行，空行分帧；冒号开头的注释行忽略。"""
+    event_name = "message"
+    data_lines: list[str] = []
+
+    def _take_frame() -> dict[str, Any] | None:
+        nonlocal event_name, data_lines
+        frame_name, raw = event_name, "\n".join(data_lines)
+        event_name, data_lines = "message", []
+        try:
+            frame = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(frame, dict):
+            return None
+        frame.setdefault("type", frame_name)
+        return frame
+
+    for line in resp.iter_lines():
+        if not line:
+            frame = _take_frame() if data_lines else None
+            if frame is not None:
+                yield frame
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event_name = value
+        elif field == "data":
+            data_lines.append(value)
+    if data_lines:  # 流在一帧中途被截断：尽力解析残留
+        frame = _take_frame()
+        if frame is not None:
+            yield frame
+
+
+def agent_chat_events(
+    agent_id: str,
+    user_id: int,
+    session_id: str,
+    message: str,
+    on_event: Callable[[dict[str, Any]], None],
+) -> tuple[bool, str]:
+    """过程事件流对话（8091 扩展接口 /api/v1/chat_events，SSE）：每条事件回调 on_event(dict)。
+
+    事件类型见 8091 ChatService.handle_message_events：run_start / llm_start / llm_delta /
+    llm_end / tool_start / tool_end / transfer / text，以及终止帧 done / error。
+    返回 (ok, 错误信息)：收到 done 为 (True, "")；error 帧、连接中断、服务异常为 (False, 原因)。
+    ok=False 且原因为 EVENTS_UNSUPPORTED 表示 8091 没有该接口，调用方回落到阻塞对话。
+    """
+    try:
+        with http().stream(
+            "POST",
+            f"{AGENT}/api/v1/chat_events",
+            json={
+                "agentId": agent_id,
+                "userId": str(user_id),
+                "sessionId": session_id,
+                "message": message,
+            },
+            headers=_headers(),
+            # 读超时不设：模型首字与耗时工具期间靠服务端 ping 保活，总时长由服务端 180s 预算约束
+            timeout=httpx.Timeout(None, connect=10.0),
+        ) as r:
+            if "text/event-stream" not in r.headers.get("content-type", ""):
+                # 非事件流：404 = 该 8091 没有此接口；其余是建会话失败的 JSON 错误体
+                if r.status_code == 404:
+                    return False, EVENTS_UNSUPPORTED
+                try:
+                    info = r.json().get("info")
+                except ValueError:
+                    info = None
+                return False, info or f"智能体服务响应异常 HTTP {r.status_code}"
+            for frame in iter_sse_frames(r):
+                on_event(frame)
+                etype = frame.get("type")
+                if etype == "error":
+                    return False, str(frame.get("message") or "智能体暂不可用")
+                if etype == "done":
+                    return True, ""
+            return False, "事件流提前结束，请重试"
+    except httpx.HTTPError as e:
+        return False, f"智能体服务连接失败（{e.__class__.__name__}），请确认 8091 已启动"
 
 
 # ---------------- 专家团（8091 扩展） ----------------

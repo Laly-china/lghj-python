@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import math
+import time
 
 import pandas as pd
 import streamlit as st
@@ -451,33 +453,99 @@ def agent_card(agent_id: str) -> tuple[str, str, str]:
 
 # ====================== Agent 思考芯片流（ZCode 式：实时流出 / 回放共用） ======================
 
-def render_thinking_chips(events: list[dict]) -> None:
-    """把轨迹事件渲染为纵向决策芯片：🧠决策 / 🔧工具(可展开看入参结果) / ➡️转交 / 📤输出。
+# 技能加载工具名（8091 装配 yml 的 tool-skills-list → load_skill）：
+# 它和其他工具走同一条 tool 轨迹事件，展示时单列为「技能」
+SKILL_TOOL = "load_skill"
+
+
+def _step_offset(e: dict, base_ts: float | None) -> tuple[str, str]:
+    """步骤相对 base_ts 的开始时刻：返回 (HTML 片段, 纯文本)；base_ts 为空时均为空串。"""
+    ts = e.get("ts")
+    if base_ts is None or ts is None:
+        return "", ""
+    dur = e.get("durationMs")
+    # llm_call / tool 的 ts 是结束时刻，回拨出开始时刻
+    began = float(ts) - (float(dur) / 1000 if isinstance(dur, (int, float)) else 0.0)
+    offset = f"+{max(began - base_ts, 0.0):.1f}s"
+    return (
+        f"<span style='color:#9CA3AF;font-size:11px;font-variant-numeric:tabular-nums'>{offset}</span> ",
+        f"{offset} ",
+    )
+
+
+def _step_searchable(e: dict) -> str:
+    """步骤的可检索文本：类型 + 管家名 + 工具/技能/专家名 + 入参 + 结果（轨迹搜索用）。"""
+    parts = [
+        str(e.get("type") or ""), str(e.get("agent") or ""),
+        agent_card(str(e.get("agent") or ""))[0], str(e.get("name") or ""),
+        agent_card(str(e.get("name") or ""))[0],
+        json.dumps(e.get("args") or {}, ensure_ascii=False) if e.get("args") else "",
+        str(e.get("result") or ""), str(e.get("narration") or ""),
+    ]
+    return " ".join(parts).lower()
+
+
+def _clip(text: str, limit: int) -> str:
+    """单行展示用的文本截断。"""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def render_thinking_chips(events: list[dict], base_ts: float | None = None, query: str = "") -> None:
+    """把轨迹事件渲染为纵向决策芯片：🧠决策 / 💭思考(推理模型才有) / 🔧工具·📘技能(可展开看入参结果) / ➡️转交 / 📤输出。
 
     run_start 不渲染；生成中与完成后的回放使用同一渲染，保证视觉一致。
+    进行中的模型/工具调用（agent_events 折算出的 _open 事件）显示为「思考中…」/「执行中…」。
+    base_ts：给定时每步前缀显示相对该时刻的开始耗时（轨迹页签的调用明细用）；
+    query：非空时只渲染能匹配该关键字的步骤。
     """
+    needle = query.strip().lower()
     for e in events:
         etype = e.get("type")
         if etype == "run_start":
             continue
+        if needle and needle not in _step_searchable(e):
+            continue
+        offset_html, offset_text = _step_offset(e, base_ts)
         dur = f" · {e.get('durationMs')}ms" if e.get("durationMs") is not None else ""
         who = agent_card(str(e.get("agent") or ""))[0]
         if etype == "llm_call":
             st.markdown(
-                f"<span style='color:#2563EB;font-size:12px'>🧠 {html_lib.escape(who)} 决策{dur} · "
+                f"{offset_html}<span style='color:#2563EB;font-size:12px'>🧠 {html_lib.escape(who)} 决策{dur} · "
                 f"{html_lib.escape(str(e.get('result') or ''))}</span>",
                 unsafe_allow_html=True,
             )
+            reasoning = str(e.get("reasoning") or "").strip()
+            narration = str(e.get("narration") or "").strip()
+            if narration:
+                # 模型先说后做：调工具前说的那句话（生成时先在回答区流出，随后移到这里）
+                st.markdown(
+                    f"<span style='color:#57606A;font-size:12px'>💬 {html_lib.escape(_clip(narration, 200))}</span>",
+                    unsafe_allow_html=True,
+                )
+            if reasoning:
+                # 推理模型的思考文本：只在生成过程实时可见（8091 的 trace 不落库）
+                with st.expander("💭 思考过程", expanded=bool(e.get("_open"))):
+                    st.markdown(
+                        "<div style='color:#57606A;font-size:12px;line-height:1.7;white-space:pre-wrap'>"
+                        f"{html_lib.escape(reasoning)}</div>",
+                        unsafe_allow_html=True,
+                    )
         elif etype == "transfer":
             target = agent_card(str(e.get("name") or ""))[0]
             st.markdown(
-                f"<span style='color:#D97706;font-size:12px'>➡️ 转交 {html_lib.escape(target)}</span>",
+                f"{offset_html}<span style='color:#D97706;font-size:12px'>➡️ 转交 {html_lib.escape(target)}</span>",
                 unsafe_allow_html=True,
             )
         elif etype == "tool":
             args_text = json.dumps(e.get("args") or {}, ensure_ascii=False)
             result_text = str(e.get("result") or "")
-            with st.expander(f"🔧 {html_lib.escape(str(e.get('name') or ''))} · {html_lib.escape(who)}{dur}", expanded=False):
+            is_skill = e.get("name") == SKILL_TOOL
+            if is_skill:
+                shown = "📘 技能 " + str((e.get("args") or {}).get("skill_name") or "")
+            else:
+                shown = "🔧 " + str(e.get("name") or "")
+            with st.expander(f"{offset_text}{shown} · {who}{dur}", expanded=False):
                 st.markdown(
                     f"<div style='color:#57606A;font-size:11px;line-height:1.7'>入参　"
                     f"<code style='color:#6B7280;word-break:break-all'>{html_lib.escape(args_text)}</code><br>"
@@ -486,7 +554,7 @@ def render_thinking_chips(events: list[dict]) -> None:
                 )
         elif etype == "agent_text":
             st.markdown(
-                f"<span style='color:#00A67D;font-size:12px'>📤 {html_lib.escape(who)} 输出结论</span>",
+                f"{offset_html}<span style='color:#00A67D;font-size:12px'>📤 {html_lib.escape(who)} 输出结论</span>",
                 unsafe_allow_html=True,
             )
 
@@ -529,3 +597,246 @@ def agent_team_status(events: list[dict], running: bool) -> dict[str, str]:
         if last_agent:
             status[last_agent] = "running"
     return status
+
+
+# ====================== Agent 轨迹时间线（DeepSeek 式「轨迹」页签：泳道图 + 统计 + 明细） ======================
+
+# 泳道自上而下：输入（提问标记）/ 模型 / 技能 / 工具 / 专家（子调用的时间跨度）
+TRAJECTORY_LANES: tuple[tuple[str, str], ...] = (
+    ("input", "输入"), ("model", "模型"), ("skill", "技能"), ("tool", "工具"), ("expert", "专家"),
+)
+# 泳道配色：紫=模型、绿=技能、橙=工具、蓝=专家（对齐 DeepSeek 轨迹图）
+LANE_COLOR: dict[str, str] = {
+    "input": "#6B7280", "model": "#7C3AED", "skill": "#059669", "tool": "#EA580C", "expert": "#2563EB",
+}
+
+# 时间轴刻度候选（秒）：取使刻度数不超过 8 的最小档
+_AXIS_STEPS = (0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600)
+
+_TRAJECTORY_CSS = """
+.lghj-traj{font-size:12px;color:#1F2328}
+.lghj-traj-row{display:flex;align-items:center;height:28px}
+.lghj-traj-lbl{flex:0 0 52px;color:#6B7480;font-size:12px}
+.lghj-traj-lane{position:relative;flex:1 1 auto;height:18px;background:#F3F4F6;border-radius:4px;overflow:hidden}
+.lghj-traj-blk{position:absolute;top:0;height:18px;border-radius:4px;color:#fff;font-size:11px;
+  line-height:18px;overflow:hidden;white-space:nowrap;padding:0 5px;box-sizing:border-box;cursor:default}
+.lghj-traj-dim{opacity:.15}
+.lghj-traj-run{background-image:repeating-linear-gradient(135deg,rgba(255,255,255,0) 0 6px,rgba(255,255,255,.4) 6px 12px);
+  animation:lghj-traj-pulse 1.1s ease-in-out infinite}
+.lghj-traj-axis{position:relative;height:18px;margin:2px 0 0 52px;color:#6B7480;font-size:10px}
+.lghj-traj-axis span{position:absolute;transform:translateX(-50%)}
+@keyframes lghj-traj-pulse{0%,100%{opacity:1}50%{opacity:.55}}
+"""
+
+
+def format_duration(duration_ms: int | float | None) -> str:
+    """毫秒 → 人读时长（<1min 保留一位小数，≥1min 用分秒）。"""
+    if duration_ms is None:
+        return "—"
+    seconds = duration_ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    return f"{int(seconds // 60)}m{int(seconds % 60):02d}s"
+
+
+def trajectory_view(
+    events: list[dict], running: bool = False, now: float | None = None
+) -> dict:
+    """把一段轨迹折算成时间线模型（纯计算，供泳道图 / 统计 / 明细共用）。
+
+    入参是 trace 形状的事件列表：/api/v1/trace 的片段（回放），或生成中的实时折算
+    （agent_events.reduce_events，含 _open 的进行中调用）。返回：
+        start / end   起止时间戳（秒；生成中 end 取当前时刻）
+        root          队长（run_start 的 agent）
+        blocks        时间块 [{lane, kind, start, end, agent, name, args, result, durationMs, running}]
+        events        入参原样（明细列表用）
+        stats         {durationMs, rounds, calls, subCalls}
+                      轮次 = 队长的模型决策次数；调用 = 技能与工具次数（全体管家）；
+                      子调用 = 队长转交专家的次数
+    """
+    now = time.time() if now is None else now
+    blocks: list[dict] = []
+    open_llm: dict[str, dict] = {}                       # agent -> 进行中的模型块
+    open_tool: dict[tuple[str, str], dict] = {}          # (agent, name) -> 进行中的技能/工具块
+    open_expert: dict[str, dict] = {}                    # 专家名 -> 进行中的专家块
+    start: float | None = None
+    last_ts = 0.0                                      # 最后一个事件的发生时刻（本轮的收尾）
+    root = ""
+    rounds = calls = sub_calls = 0
+
+    for e in events:
+        etype = e.get("type") or ""
+        agent = str(e.get("agent") or "")
+        ts = float(e.get("ts") or 0.0)
+        last_ts = max(last_ts, ts)
+        dur_ms = e.get("durationMs")
+        # llm_call / tool 的 ts 是结束时刻，回拨出开始时刻
+        at = ts - float(dur_ms) / 1000 if isinstance(dur_ms, (int, float)) else ts
+
+        # 专家块在执行权回到其他管家手上时收口
+        for name in [n for n in open_expert if n != agent]:
+            open_expert.pop(name).update(end=at, running=False)
+
+        if etype == "run_start":
+            start, root = ts, agent
+            blocks.append({"lane": "input", "kind": "input", "start": ts, "end": ts, "agent": agent,
+                           "name": str(e.get("name") or ""), "args": None, "result": "",
+                           "durationMs": 0, "running": False})
+        elif etype == "llm_call":
+            if agent == root:
+                rounds += 1
+            block = open_llm.pop(agent, None)
+            if block is None:
+                block = {"lane": "model", "kind": "model", "start": at, "agent": agent, "name": ""}
+                blocks.append(block)
+            in_progress = bool(e.get("_open"))
+            block.update(end=None if in_progress else ts, result=str(e.get("result") or ""),
+                         durationMs=dur_ms, running=in_progress, narration=e.get("narration"))
+        elif etype == "tool":
+            is_skill = e.get("name") == SKILL_TOOL
+            calls += 1
+            kind = "skill" if is_skill else "tool"
+            key = (agent, str(e.get("name") or ""))
+            block = open_tool.pop(key, None)
+            if block is None:
+                block = {"lane": kind, "kind": kind, "start": at, "agent": agent, "name": key[1]}
+                blocks.append(block)
+            in_progress = bool(e.get("_open"))
+            block.update(end=None if in_progress else ts, args=e.get("args"),
+                         result=str(e.get("result") or ""), durationMs=dur_ms, running=in_progress)
+        elif etype == "transfer":
+            sub_calls += 1
+            block = {"lane": "expert", "kind": "expert", "start": ts, "end": None, "agent": agent,
+                     "name": str(e.get("name") or ""), "args": None, "result": "",
+                     "durationMs": None, "running": True}
+            open_expert[block["name"]] = block
+            blocks.append(block)
+        elif etype == "agent_text":
+            block = open_expert.pop(agent, None)  # 专家给出结论 → 本次子调用结束
+            if block is not None:
+                block.update(end=ts, running=False)
+
+    if start is None:
+        start = min((b["start"] for b in blocks), default=now)
+    # 未收尾的块：生成中延伸到「现在」；回放时收拢为零长（残存的进行中占位）
+    ends = [last_ts] + [
+        b["end"] if b["end"] is not None else (now if running else b["start"]) for b in blocks
+    ]
+    if running:
+        ends.append(now)
+    end = max(max(ends), start)
+    for b in blocks:
+        if b["end"] is None:
+            b["end"] = now if running else b["start"]
+    return {
+        "start": start,
+        "end": end,
+        "root": root,
+        "blocks": blocks,
+        "events": list(events),
+        "stats": {
+            "durationMs": int((end - start) * 1000),
+            "rounds": rounds,
+            "calls": calls,
+            "subCalls": sub_calls,
+        },
+    }
+
+
+def _block_searchable(b: dict) -> str:
+    """时间块的可检索文本：管家名 + 技能/工具/专家名 + 入参 + 结果（轨迹搜索用）。"""
+    args = b.get("args")
+    return " ".join([
+        agent_card(str(b.get("agent") or ""))[0],
+        str(b.get("name") or ""), agent_card(str(b.get("name") or ""))[0],
+        json.dumps(args, ensure_ascii=False) if args else "",
+        str(b.get("result") or ""), str(b.get("narration") or ""),
+    ]).lower()
+
+
+def trajectory_html(view: dict, query: str = "") -> str:
+    """泳道时间线 HTML（输入/模型/技能/工具/专家 + 时间轴）：每个时间块一条色带，悬停看详情。
+
+    query 非空时不匹配的块变淡；进行中的块带斜纹并闪烁（随页面刷新片段向右生长）。
+    """
+    start, end = view["start"], view["end"]
+    span = max(end - start, 1e-3)
+    needle = query.strip().lower()
+
+    def _pos(t: float) -> float:
+        return (t - start) / span * 100
+
+    rows = []
+    for lane, label in TRAJECTORY_LANES:
+        cells = []
+        for b in view["blocks"]:
+            if b["lane"] != lane:
+                continue
+            meta, icon = agent_card(str(b.get("agent") or ""))[:2]
+            dur = f" · {b['durationMs']}ms" if b.get("durationMs") is not None else ""
+            if b["kind"] == "input":
+                cells.append(
+                    '<span class="lghj-traj-blk" style="left:0;width:auto;padding:0 7px;'
+                    f'background:{LANE_COLOR["input"]}" title="{html_lib.escape(str(b.get("name") or "提问"))}">'
+                    "● 提问</span>"
+                )
+                continue
+            if b["kind"] == "expert":
+                who, icon = agent_card(str(b.get("name") or ""))[:2]
+                title = f"子调用：{who}（{meta} 转交）"
+            else:
+                who = meta
+                if b["kind"] == "skill":
+                    skill = str(((b.get("args") or {}).get("skill_name")) or "")
+                    title = f"{meta} 加载技能：{skill}{dur}"
+                elif b["kind"] == "tool":
+                    title = f"{meta} 调用工具：{b.get('name')}{dur}"
+                else:
+                    title = f"{meta} 模型决策{dur} · {b.get('result') or ''}"
+            left = _pos(b["start"])
+            width = max(_pos(b["end"]) - left, 0.0)
+            # 宽度足够才写名字，很窄只留图标，再窄留空（详情看悬停提示）
+            text = f"{icon}{who}" if width >= 11 else (icon if width >= 2.5 else "")
+            classes = "lghj-traj-blk"
+            if b.get("running"):
+                classes += " lghj-traj-run"
+            if needle and needle not in _block_searchable(b):
+                classes += " lghj-traj-dim"
+            cells.append(
+                f'<span class="{classes}" style="left:{left:.2f}%;width:{max(width, 0.4):.2f}%;'
+                f'background:{LANE_COLOR[lane]}" title="{html_lib.escape(title)}">'
+                f"{html_lib.escape(text)}</span>"
+            )
+        rows.append(
+            f'<div class="lghj-traj-row"><span class="lghj-traj-lbl">{label}</span>'
+            f'<div class="lghj-traj-lane">{"".join(cells)}</div></div>'
+        )
+
+    step = next((s for s in _AXIS_STEPS if span / s <= 8), _AXIS_STEPS[-1])
+    if span / step > 8:  # 超长轨迹：按 10 分钟向上取整，保证刻度数有界
+        step = math.ceil(span / 8 / 600) * 600
+    ticks, t = [], 0.0
+    while t <= span + 1e-9:
+        ticks.append(t)
+        t += step
+    axis = "".join(
+        f'<span style="left:{_pos(start + tick):.2f}%">{format_duration(tick * 1000)}</span>'
+        for tick in ticks
+    )
+    return (
+        f"<style>{_TRAJECTORY_CSS}</style>"
+        '<div class="lghj-traj">'
+        + "".join(rows)
+        + f'<div class="lghj-traj-axis">{axis}</div>'
+        "</div>"
+    )
+
+
+def render_trajectory(view: dict, query: str = "") -> None:
+    """渲染泳道时间线 + 调用明细（统计条与搜索框由调用方绘制，搜索框需要 widget key）。
+
+    明细复用 render_thinking_chips（带相对耗时），query 非空时只留匹配的步骤。
+    """
+    st.html(trajectory_html(view, query))
+    st.markdown("**调用明细**")
+    render_thinking_chips(view["events"], base_ts=view["start"], query=query)

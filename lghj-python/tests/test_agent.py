@@ -199,7 +199,7 @@ def test_chat_toolchain_via_internal_api(client: httpx.Client, trader_user: dict
 
 
 def test_chat_stream_nonempty(client: httpx.Client, suffix: str):
-    """POST /api/v1/chat_stream：HTTP 200 text/plain chunked，流式内容非空。"""
+    """POST /api/v1/chat_stream：HTTP 200 text/plain chunked，逐字文本流非空。"""
     agent_id = client.get(f"{AGENT}/api/v1/query_ai_agent_config_list").json()["data"][0]["agentId"]
     user_key = f"f7stream_{suffix}"
     r = client.post(f"{AGENT}/api/v1/create_session", json={"agentId": agent_id, "userId": user_key})
@@ -218,6 +218,102 @@ def test_chat_stream_nonempty(client: httpx.Client, suffix: str):
             chunks.append(chunk)
     body = "".join(chunks)
     assert body.strip(), "SSE/文本流不应为空"
+    # 事件粒度是逐字文本（本工程扩展）：一句话应由多个分块到达，而非整段一次给出
+    assert len(chunks) >= 3, f"文本流应逐字分块到达，实际 {len(chunks)} 块"
+
+
+def test_chat_events_stream(client: httpx.Client, suffix: str):
+    """POST /api/v1/chat_events（LLM 真调，SSE 过程事件流）。
+
+    首帧 run_start、末帧 done；正文以多帧 llm_delta 逐字给出；模型调用的开始/结束成对且
+    带耗时；done 带完整回答（= 正文增量拼接）与本轮轨迹（仍是原 5 种事件），且在历史落库之后给出。
+    """
+    agent_id = client.get(f"{AGENT}/api/v1/query_ai_agent_config_list").json()["data"][0]["agentId"]
+    user_key = f"f7events_{suffix}"
+    r = client.post(f"{AGENT}/api/v1/create_session", json={"agentId": agent_id, "userId": user_key})
+    session_id = r.json()["data"]["sessionId"]
+
+    with client.stream("POST", f"{AGENT}/api/v1/chat_events",
+                       json={"agentId": agent_id, "userId": user_key,
+                             "sessionId": session_id,
+                             "message": "请用一句话说明风险提示。不要调用工具。"},
+                       timeout=180.0) as resp:
+        assert resp.status_code == 200
+        ctype = resp.headers.get("content-type", "")
+        assert "text/event-stream" in ctype, f"过程事件流 content-type 应为 text/event-stream: {ctype}"
+        frames = _parse_sse(resp)
+
+    types = [f["type"] for f in frames]
+    assert types[0] == "run_start", f"首帧应为 run_start: {types[:3]}"
+    assert types[-1] == "done", f"末帧应为 done: {types[-3:]}"
+
+    # 逐字输出：正文以多帧增量给出
+    text_deltas = [f for f in frames if f["type"] == "llm_delta" and f.get("kind") == "text"]
+    assert len(text_deltas) >= 2, f"正文应逐字推送（llm_delta 多帧）: {types}"
+
+    # 执行过程：模型调用开始/结束成对；工具（若有）同样成对
+    for start_type, end_type in (("llm_start", "llm_end"), ("tool_start", "tool_end")):
+        starts = [f for f in frames if f["type"] == start_type]
+        ends = [f for f in frames if f["type"] == end_type]
+        assert len(starts) == len(ends), f"{start_type}/{end_type} 应成对: {types}"
+        assert all(f.get("durationMs") is not None for f in ends)
+    assert any(f["type"] == "llm_start" for f in frames)
+
+    done = frames[-1]
+    content = done.get("content") or ""
+    assert content.strip(), f"done 应带完整回答: {done}"
+    text_frames = [f for f in frames if f["type"] == "text"]
+    assert "\n".join(f["text"] for f in text_frames) == content, "完整回答应等于各段已确认文本"
+    # 最后一段回答由正文增量逐字给出（模型若在更早的轮次先吐字再改调工具，那部分不属于回答）
+    assert "".join(f["text"] for f in text_deltas).endswith(text_frames[-1]["text"])
+
+    # done 附带的轨迹与 /api/v1/trace 同形（原 5 种事件），模型调用次数与过程帧一致
+    trace = done.get("trace") or []
+    assert trace and trace[0]["type"] == "run_start", f"done 应带本轮轨迹: {trace}"
+    for e in trace:
+        for field in ("seq", "ts", "type", "agent"):
+            assert field in e, f"轨迹事件缺公共字段 {field}: {e}"
+        assert e["type"] in ("run_start", "llm_call", "transfer", "tool", "agent_text"), f"非法事件类型: {e}"
+    n_llm_ends = sum(1 for f in frames if f["type"] == "llm_end")
+    assert n_llm_ends == sum(1 for e in trace if e["type"] == "llm_call")
+
+    # done 在落库之后给出：历史里已有这轮回答
+    r = client.get(f"{AGENT}/api/v1/history_messages", params={"sessionId": session_id})
+    messages = r.json()["data"]
+    assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == content
+
+    # 清理：删除历史会话
+    r = client.delete(f"{AGENT}/api/v1/history_session",
+                      params={"sessionId": session_id, "userId": user_key})
+    assert_response_ok(r.json())
+
+
+def test_chat_events_bad_agent_id(client: httpx.Client):
+    """chat_events 的建会话失败契约与 chat_stream 一致：统一 Response 错误体 E0001（非事件流）。"""
+    r = client.post(f"{AGENT}/api/v1/chat_events",
+                    json={"agentId": "no-such-agent-f7", "userId": "f7bad-events"})
+    assert r.status_code == 200
+    assert "text/event-stream" not in r.headers.get("content-type", "")
+    assert r.json()["code"] == "E0001", f"应返回 E0001: {r.json()}"
+
+
+def _parse_sse(resp: httpx.Response) -> list[dict]:
+    """把 SSE 响应解析为帧列表（data: 行 JSON；event:/注释行由 JSON 自带的 type 覆盖，忽略）。"""
+    import json
+
+    frames: list[dict] = []
+    data_lines: list[str] = []
+    for line in resp.iter_lines():
+        if not line:
+            if data_lines:
+                frames.append(json.loads("\n".join(data_lines)))
+                data_lines = []
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[len("data:"):].lstrip())
+    if data_lines:
+        frames.append(json.loads("\n".join(data_lines)))
+    return frames
 
 
 # ====================== 扩展接口：Agent 流程可视化（trace / agent_team） ======================

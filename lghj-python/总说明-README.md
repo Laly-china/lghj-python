@@ -27,6 +27,7 @@ lghj-python/                     本工程根目录
 │   ├── 文件清单-file-manifest.md  前端文件清单/启动方式/设计说明
 │   ├── streamlit_app.py         入口（登录/导航/条件管理端）
 │   ├── api.py / components.py   三后端 API 客户端 / 同花顺风格组件与 ECharts 图表
+│   ├── agent_events.py          AI 投顾过程事件缓冲与折算（逐字输出 + 轨迹可视化的数据侧）
 │   ├── .streamlit/config.toml   深色 + THS 红主题（涨红跌绿）
 │   ├── app_pages/               7 个页面（行情/个股/交易/自选/AI投顾/社区/管理端）
 │   └── 启动前端-run-web.bat      一键启动
@@ -36,12 +37,12 @@ lghj-python/                     本工程根目录
 │   │                              + 对话主区（实时思考芯片 + 右上角工作指示）
 │   ├── api_client.py            8080 登录 / 8091 chat·trace·history·kb 客户端
 │   └── 启动投顾终端-run-agent-web.bat  一键启动
-└── tests/                       Phase 7 联调自测（pytest 契约测试，73 条用例，
-    │                              含 Agent 可视化/历史/知识库扩展接口用例）
+└── tests/                       Phase 7 联调自测（pytest，112 条用例：86 条 HTTP 契约 + 26 条离线单元，
+    │                              含 Agent 可视化/历史/知识库扩展接口与过程事件流用例）
     ├── 文件清单-file-manifest.md  测试文件双语说明与运行方式
-    ├── API清单-api-inventory.md   前端 7 模块梳理出的全量 API 契约清单（57 项）
+    ├── API清单-api-inventory.md   前端 7 模块梳理出的全量 API 契约清单（57 项 + 本工程扩展接口）
     ├── 联调报告-integration-report.md  覆盖率/通过率/bug 清单/端到端结论
-    └── conftest.py + test_*.py（7 个）  契约用例（pytest 收集约定保留英文命名）
+    └── conftest.py + test_*.py（10 个）  契约用例（pytest 收集约定保留英文命名；test_agent_stream.py 为离线单元测试）
 ```
 
 ## 二、服务与端口
@@ -162,7 +163,7 @@ cd lghj-python
 
 详见 `ai-agent-server/文件清单-file-manifest.md`。DDD 分层复现原 `ai-agent-scaffoid-feng`，
 4 个路由挂载在 `/api/v1/*`：`GET query_ai_agent_config_list`、`GET/POST create_session`、
-`POST chat`、`POST chat_stream`（文本流）。统一响应体 `Response{code:"0000", info, data}`。
+`POST chat`、`POST chat_stream`（逐字文本流）。统一响应体 `Response{code:"0000", info, data}`。
 litellm 走 OpenAI 兼容协议调 DeepSeek（环境变量 `DEEPSEEK_API_KEY`）；工具
 `querySimTradeProfile` / `queryRealtimeMarket` 经 `X-Internal-Token` 调 8080
 `/api/internal/*`。同 (agentId, userId) 的会话幂等复用。另含多个**本工程扩展接口**
@@ -173,14 +174,23 @@ tool/agent_text 五种事件）、`GET /api/v1/agent_team`（团队结构）、�
 可独立对话 agent。供 AI 投顾终端 agent-web（8502，马维斯式布局：管家团队侧栏 /
 实时思考可视化 / 历史会话 / 知识库）与 Streamlit 前端的状态灯可视化使用。
 
+**扩展：过程事件流（2026-12 新增，非原 Java）**——`POST /api/v1/chat_events`（SSE）：模型调用改为
+真正逐字流式，一次对话放到独立线程里跑，执行过程按发生顺序即时推送（模型/技能/工具/专家转交的
+开始与结束、正文与思考增量），终止帧 `done` 带完整回答与本轮轨迹（历史落库之后给出）。
+`chat_stream` 改为从同一事件流取正文增量，因此也是逐字下发；`chat` 与落库的轨迹（5 种事件）不变。
+本机实测首字延迟约 0.9 秒（原先要等整轮 17 秒才看到回答）。
+
 ### streamlit-web（Streamlit 前端，8501）
 
 同花顺风格交易终端（原 Vue 前端的替代）：行情/K线/分时/预测/新闻、模拟交易、自选、
 社区、管理端，契约与原前端一致。另含**本工程扩展**的马维斯式 AI 投顾体验：侧栏
 「管家团队」（队长+专家点击单独对话）/「个人知识库」（上传 txt/md，投顾可检索
 引用）/「历史对话」（MySQL 持久化、可滑动回看续聊）+ 账户卡片固定左下角；AI 投顾
-页发问后实时显示思考过程（右上角"N 位管家工作中"指示 + 管家卡片条状态灯 +
-点击下钻思考面板）。依赖 8091 扩展接口，不可用时自动降级。
+页为 **DeepSeek 式「对话 / 轨迹」双页签（2026-12）**：「对话」页回答逐字流出，回答上方的
+思考面板实时流出执行步骤（🧠决策/💬先说后做/💭思考/🔧工具/📘技能/➡️转交/📤输出），完成后
+收起、历史消息可回放；「轨迹」页是泳道时间线（输入/模型/技能/工具/专家）+ 时长/轮次/调用/
+子调用统计 + 搜索 + 带耗时的调用明细，生成中实时生长，之后可回放任一轮。依赖 8091 扩展接口
+（含过程事件流），不可用时自动降级（旧版 8091 回落为阻塞对话 + 轨迹轮询）。
 
 **扩展：多模型选择（cc-switch 风格，2026-11 新增，非原 Java）**——用户在前端「模型设置」页
 自配多个 OpenAI 兼容提供商（DeepSeek/通义千问/Kimi/GLM/OpenAI/自定义）并一键切换：
@@ -206,4 +216,8 @@ tool/agent_text 五种事件）、`GET /api/v1/agent_team`（团队结构）、�
 68 条 pytest 契约用例覆盖 55/55 可测 API（100%），含跨服务链路（8001 分时→8080、
 8091 工具→8080 内部 API）与真实 LLM 调用；联调修复 2 个服务缺陷（分时取数超时、
 画像接口 Decimal.divide），两轮全量 68/68 通过。后增 Agent 流程可视化扩展接口
-用例 3 条（/api/v1/agent_team、/api/v1/trace 结构与工具调用记录），现共 71 条。
+用例 3 条（/api/v1/agent_team、/api/v1/trace 结构与工具调用记录）；其后陆续补充
+立项扩展专家、多模型选择等用例，2026-12 又新增过程事件流 `chat_events` 契约 2 条与离线单元
+测试 26 条（`test_agent_stream.py`，不需要起服务、不调真实 LLM）。**用例数随开发变动，
+以 `pytest tests --collect-only` 的收集数为准**（2026-12-12 为 112 条，全量实测通过）。
+`test_8080_minute_index_symbol` 首跑可能因预测服务冷启动取数为空而失败，重跑即过。

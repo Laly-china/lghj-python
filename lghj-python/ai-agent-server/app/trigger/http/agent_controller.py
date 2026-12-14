@@ -10,11 +10,14 @@
     POST /api/v1/create_session               创建会话（POST，body: {agentId, userId}）
     POST /api/v1/chat                          阻塞对话（body: {agentId, userId, sessionId, message}）
     POST /api/v1/chat_stream                   流式对话（ResponseBodyEmitter：原样写文本流，无 SSE data: 前缀）
+本工程扩展（原 Java 无）：
+    POST /api/v1/chat_events                   过程事件流（SSE）：逐字输出 + 模型/技能/工具/专家的执行过程
 统一响应体 Response{code, info, data}；异常按 AppException.code / UN_ERROR 兜底。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator
 
@@ -130,25 +133,19 @@ def chat(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseDTO]:
         return Response.build(ResponseCode.UN_ERROR.value, ResponseCode.UN_ERROR.info)
 
 
-# ====================== chat_stream：流式对话 ======================
+# ====================== chat_stream / chat_events：流式对话 ======================
 
-@router.post("/chat_stream", response_model=None)
-def chat_stream(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseDTO] | StreamingResponse:
-    """流式对话（对应原 Java chatStream + ResponseBodyEmitter）。
+def _prepare_stream_session(chat_service: ChatService, dto: ChatRequestDTO) -> str | Response:
+    """流式类接口的建会话前置：sessionId 为空先建会话。
 
-    原 Java 用 ResponseBodyEmitter.send(event.stringifyContent()) 把每个事件文本
-    原样写入响应体（无 "data:" SSE 前缀），超时 3 分钟。Python 侧用 StreamingResponse
-    等价实现：事件粒度为一次模型响应（与原 Java 非流式事件模型一致）。
-
-    偏差处理：原 Java 会话创建失败时 emitter.completeWithError 触发 HTTP 500；
-    这里在建立流之前完成校验/建会话，失败时返回统一 Response 错误体（HTTP 200），
-    与本服务其余接口的错误契约保持一致（见交付报告偏差说明）。
+    失败时返回统一 Response 错误体（HTTP 200，与本服务其余接口的错误契约一致），
+    调用方用 isinstance(..., Response) 判断。
     """
-    chat_service = _get_chat_service(request)
     try:
         session_id = dto.sessionId
         if not session_id:
             session_id = chat_service.create_session(dto.agentId, dto.userId)
+        return session_id
     except AppException as exc:
         logger.error("chat stream failed: %s", exc)
         return Response.build(exc.code, exc.info)
@@ -156,11 +153,35 @@ def chat_stream(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseD
         logger.error("chat stream failed", exc_info=True)
         return Response.build(ResponseCode.UN_ERROR.value, ResponseCode.UN_ERROR.info)
 
+
+@router.post("/chat_stream", response_model=None)
+def chat_stream(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseDTO] | StreamingResponse:
+    """流式对话（对应原 Java chatStream + ResponseBodyEmitter）。
+
+    原 Java 用 ResponseBodyEmitter.send(event.stringifyContent()) 把每个事件文本
+    原样写入响应体（无 "data:" SSE 前缀），超时 3 分钟。Python 侧用 StreamingResponse
+    等价实现；事件粒度由「一次模型响应」细化为逐字文本（本工程扩展：经过程事件流
+    取得，模型走非流式回落时仍按整段输出），消费方按文本流拼接即可。
+
+    偏差处理：原 Java 会话创建失败时 emitter.completeWithError 触发 HTTP 500；
+    这里在建立流之前完成校验/建会话，失败时返回统一 Response 错误体（HTTP 200），
+    与本服务其余接口的错误契约保持一致（见交付报告偏差说明）。
+    """
+    chat_service = _get_chat_service(request)
+    session_id = _prepare_stream_session(chat_service, dto)
+    if isinstance(session_id, Response):
+        return session_id
+
     def event_body() -> Iterator[str]:
         try:
-            events = chat_service.handle_message_stream(dto.agentId, dto.userId, session_id, dto.message)
-            for event in events:
-                text = event.stringify_content()
+            for event in chat_service.handle_message_events(dto.agentId, dto.userId, session_id, dto.message):
+                etype = event.get("type")
+                if etype == "llm_delta" and event.get("kind") == "text":
+                    text = event.get("text") or ""  # 逐字增量；推理模型的思考过程不进正文
+                elif etype == "text" and not event.get("streamed"):
+                    text = event.get("text") or ""  # 未逐字推送过的整段文本（非流式回落）
+                else:
+                    text = ""
                 if text:
                     yield text
         except Exception:  # noqa: BLE001 对齐原 Java completeWithError：记录并终止流
@@ -170,6 +191,44 @@ def chat_stream(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseD
     return StreamingResponse(
         event_body(),
         media_type="text/plain; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # nginx 场景关闭缓冲，保证流式
+        },
+    )
+
+
+@router.post("/chat_events", response_model=None)
+def chat_events(request: Request, dto: ChatRequestDTO) -> Response[ChatResponseDTO] | StreamingResponse:
+    """过程事件流（本工程扩展，SSE）：逐字输出 + 执行过程可视化。
+
+    响应体为 text/event-stream，每帧：
+        event: <type>\\ndata: <JSON>\\n\\n
+    type 与字段见 ChatService.handle_message_events；冒号开头的行是注释
+    （首帧 connected、空闲 ping），消费方忽略即可。执行过程（模型/技能/工具/专家的
+    开始与结束）与文本增量在发生时即时下发，终止帧为 done（正常）或 error（失败）。
+    建会话失败的错误契约与 chat_stream 一致（统一 Response 错误体，HTTP 200）。
+    """
+    chat_service = _get_chat_service(request)
+    session_id = _prepare_stream_session(chat_service, dto)
+    if isinstance(session_id, Response):
+        return session_id
+
+    def event_body() -> Iterator[str]:
+        yield ": connected\n\n"  # 先把响应头发出去，前端不必等首个模型分片
+        try:
+            for event in chat_service.handle_message_events(dto.agentId, dto.userId, session_id, dto.message):
+                if event.get("type") == "ping":
+                    yield ": ping\n\n"
+                    continue
+                yield f"event: {event.get('type')}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception:  # noqa: BLE001 对齐原 Java completeWithError：记录并终止流
+            logger.error("send stream event failed", exc_info=True)
+            return
+
+    return StreamingResponse(
+        event_body(),
+        media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",  # nginx 场景关闭缓冲，保证流式

@@ -12,8 +12,9 @@
 | `api.py` | 三后端 API 客户端：Result/Response/裸 JSON 三种响应体适配、token 头注入、401 强制登出、登录注册、行情/K线/分时/预测/新闻、自选、账户交易、社区、AI 投顾、管理端全量封装；行情/ K线带 `st.cache_data` 短缓存 |
 | `components.py` | 同花顺风格共享组件：涨红跌绿配色与 Styler 着色、个股行情头部（大字现价+涨跌箭头）、三大指数看板、ECharts 图表 option 构造（K线蜡烛+MA+成交量、分时白价黄均、预测历史实线+未来红色虚线） |
 | `.streamlit/config.toml` | 同花顺风格主题（白色背景版，2026-11-04 由深色改为浅色）：白底 #FFFFFF、卡片浅灰 #F5F6F8、主色 THS 红 #E64545、涨红跌绿语义色保留 |
-| `api.py` | 三后端 API 客户端：Result/Response/裸 JSON 三种响应体适配、token 头注入、401 强制登出、登录注册、行情/K线/分时/预测/新闻、自选、账户交易、社区、AI 投顾（chat/trace/agent_team/**历史×3/知识库×3** 扩展接口）、管理端全量封装；行情/ K线带 `st.cache_data` 短缓存 |
-| `components.py` | 同花顺风格共享组件：涨红跌绿配色与 Styler 着色、个股行情头部（大字现价+涨跌箭头）、三大指数看板、ECharts 图表 option 构造（K线蜡烛+MA+成交量、分时白价黄均、预测历史实线+未来红色虚线）；**Agent 可视化组件（本工程扩展）**：管家卡片映射表与 agent_card/agent_card_name 助手、轨迹切片 slice_current_run、状态推导 agent_team_status、思考芯片流 agent_thinking_stream/render_thinking_chips（🧠决策/🔧工具/➡️转交/📤输出；实时与回放共用一渲染） |
+| `api.py` | 三后端 API 客户端：Result/Response/裸 JSON 三种响应体适配、token 头注入、401 强制登出、登录注册、行情/K线/分时/预测/新闻、自选、账户交易、社区、AI 投顾（chat/trace/agent_team/**历史×3/知识库×3** 扩展接口）、管理端全量封装；行情/ K线带 `st.cache_data` 短缓存；**过程事件流客户端（2026-12）**：`agent_chat_events`（POST /api/v1/chat_events，SSE，每条事件回调 on_event；8091 无该接口时返回 EVENTS_UNSUPPORTED 供回落）与 SSE 解析 `iter_sse_frames` |
+| `components.py` | 同花顺风格共享组件：涨红跌绿配色与 Styler 着色、个股行情头部（大字现价+涨跌箭头）、三大指数看板、ECharts 图表 option 构造（K线蜡烛+MA+成交量、分时白价黄均、预测历史实线+未来红色虚线）；**Agent 可视化组件（本工程扩展）**：管家卡片映射表与 agent_card/agent_card_name 助手、轨迹切片 slice_current_run、状态推导 agent_team_status、思考芯片流 agent_thinking_stream/render_thinking_chips（🧠决策/🔧工具/📘技能/➡️转交/📤输出；实时与回放共用一渲染；可带相对耗时、按关键字过滤；模型「先说后做」的话与推理模型的思考文本挂在对应决策步下）；**轨迹时间线（2026-12，DeepSeek 式）**：`trajectory_view` 把一段轨迹折算成时间块（输入/模型/技能/工具/专家五条泳道 + 时长/轮次/调用/子调用统计；进行中的调用延伸到「现在」）、`trajectory_html` 渲染泳道图（色带 + 悬停详情 + 时间轴刻度，搜索未命中变淡）、`render_trajectory` 输出时间线与调用明细 |
+| `agent_events.py` | **AI 投顾过程事件缓冲与折算（2026-12，纯计算，不依赖 Streamlit）**：`ChatRunBuffer`（一轮对话的事件缓冲，后台线程 feed / 页面线程 snapshot）与 `reduce_events`（把 SSE 过程事件折算成与 /api/v1/trace 同形的事件列表——未收尾的模型/工具调用以「思考中…/执行中…」占位并标 `_open`，同时给出回答文本与终止帧；思考面板、状态灯、轨迹时间线因此不必区分实时与回放） |
 | `.streamlit/config.toml` | 同花顺风格主题（基于官方 financial-dashboard 模板改造）：**浅色版**——白底 #FFFFFF、浅灰侧栏 #F7F8FA、主色 THS 红 #E64545、语义色白底加深变体（红涨 #E64545 / 绿跌 #00A67D / 均价线深黄 #D48806 / 蓝 #2563EB / 紫 #7C3AED）；原深色版（深底 #0E1114）已整体切换为浅色 |
 | `app_pages/行情-market.py` | 行情页：三大指数（5 秒 fragment 自刷新）、股票搜索（LIKE，点击行进个股）、自选速览 |
 | `app_pages/个股-stock.py` | 个股页：实时行情头部（5 秒自刷新）、加/移自选、四个懒加载标签（分时/K线 D-W-M/AI 预测/新闻） |
@@ -21,7 +22,7 @@
 | `app_pages/自选-watchlist.py` | 自选股页：现价/涨跌幅着色列表，选中行可跳个股或移除 |
 | `app_pages/AI投顾-advisor.py` | AI 投顾页：智能体选择、会话幂等复用、chat 对话（含建议 pills、清空对话）；顶部「当前模型」徽标（用户自配 > 系统默认） |
 | `app_pages/模型设置-model-settings.py` | **模型设置页（cc-switch 风格多模型选择）**：云端预设（DeepSeek/通义千问/Kimi/GLM/OpenAI/自定义，切预设自动回填地址+模型名+补全路径）、保存（同名覆盖，key 密码框）、**厂商模型列表实时拉取**（api.fetch_vendor_models 直连厂商 OpenAI 兼容 /models 接口，拉取后下拉选择自动填模型名——跟随厂商模型上下架，不依赖预置名）、配置卡片列表（key 打码、设为当前/删除）；配置存 8080，聊天时 8091 按用户路由 |
-| `app_pages/AI投顾-advisor.py` | AI 投顾页（**ZCode 式思考流终端，本工程扩展**）：侧栏管家选择/历史回看联动、当前管家头栏、后台线程 chat + 每 2 秒轮询轨迹——**思考过程在回答之前（回答气泡内上方「深度思考中…·已N步」实时展开，完成后收起为「已深度思考·N步」，历史消息同样回放；🧠决策耗时/🔧工具可展开看入参结果/➡️转交/📤输出）** + 生成期间右上角"⚡N 位管家正在工作中"指示、建议 pills（**点击即提问，与聊天输入框共用 `_submit_question` 提交路径**——修复了 pills 只落消息不触发后端对话的 bug）、清空对话（原管家卡片条已按需求移除，状态推导仅用于工作指示） |
+| `app_pages/AI投顾-advisor.py` | AI 投顾页（**ZCode 式思考流终端，本工程扩展**）：侧栏管家选择/历史回看联动、当前管家头栏、专家团权重；**DeepSeek 式「对话 / 轨迹」双页签（2026-12，懒加载）**——「对话」：后台线程消费 8091 过程事件流，回答**逐字流出**（0.5 秒刷新片段重画；尾部未确认的临时文本在模型改调工具时移入思考面板），回答气泡内上方「深度思考中…·已N步」面板实时流出执行步骤（🧠决策/💬先说后做/💭思考/🔧工具/📘技能/➡️转交/📤输出），完成后收起为「已深度思考·N步」，历史消息同样回放；生成期间右上角"⚡N 位管家正在工作中"指示；「轨迹」：回放任一轮的泳道时间线（输入/模型/技能/工具/专家）+ 时长/轮次/调用/子调用统计 + 搜索（未命中变淡、明细只留命中步骤）+ 带相对耗时的调用明细，生成中实时生长；建议 pills（**点击即提问，与聊天输入框共用 `_submit_question` 提交路径**）；8091 版本过旧（无过程事件流接口）时自动回落为阻塞对话 + 每 2 秒轮询轨迹；清空对话 |
 | `app_pages/社区-community.py` | 社区页：热门/我的/关注流/按用户四标签、发布博客（**context 字段契约**）、点赞、关注作者、二级评论树（回复/点赞/删除）、翻页 |
 | `app_pages/管理端-admin.py` | 管理端：用户（走扩展端点 `/api/admin/user/page_ext`；用户名/昵称筛选、分页、启用/禁用按钮、二次确认删除——兼容自助注册无角色行账号、当前管理员账号防误操作保护、新增用户）、股票（列表+按代码幂等更新）、博客/评论（删除，评论用 ButtonColumn）、委托/成交双栏分页 |
 | `启动前端-run-web.bat` | 一键启动（8501），相对路径，GBK 编码 |
@@ -52,5 +53,8 @@ cd streamlit-web && "../../env/venv-虚拟环境/Scripts/python.exe" -m streamli
   （依赖 8091 的 trace/agent_team/history_*/kb_* 扩展接口，原 Java 无；详见
   ../ai-agent-server/文件清单-file-manifest.md）；8091 未提供扩展接口时 AI 投顾页
   自动降级隐藏卡片条，对话功能不受影响
+- AI 投顾页的逐字输出与「轨迹」页签依赖 8091 的 SSE 过程事件流 `POST /api/v1/chat_events`
+  （2026-12 新增）；8091 是旧版本（无该接口）时页面自动回落为阻塞对话 + 轨迹轮询，
+  回答在结束时整段给出、轨迹只有已完成的步骤
 - 历史会话存在 MySQL（agent_chat_* 扩展表）；注意 8091 重启后内存会话丢失，
   历史回看可续聊但 LLM 上下文不回放（续聊按新上下文处理）

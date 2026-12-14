@@ -111,7 +111,13 @@
 | 52 | GET `/api/v1/query_ai_agent_config_list` | 无 | `Response{code:"0000", info:"成功", data:[{agentId, agentName, agentDesc}]}`（Prediction.vue 取 `res.data` 数组、`agent.agentId`） |
 | 53 | POST `/api/v1/create_session` | body `{agentId, userId}`（另有 GET 同名接口） | `data:{sessionId}`（Prediction.vue 取 `res.data?.sessionId`；同 userId 幂等复用） |
 | 54 | POST `/api/v1/chat` | body `{agentId, userId, sessionId, message}` | `data:{content}`（各事件文本按 `\n` 连接；Prediction.vue 取 `res.data?.content`） |
-| 55 | POST `/api/v1/chat_stream` | 同 chat | HTTP 200 `text/plain` chunked 文本流（无 `data:` SSE 前缀；前端未接，属后端契约，抽测流非空） |
+| 55 | POST `/api/v1/chat_stream` | 同 chat | HTTP 200 `text/plain` chunked 文本流（无 `data:` SSE 前缀；原 Vue 前端未接，属后端契约，抽测流非空）。**本工程细化（2026-12）**：逐字文本下发（抽测分块数 ≥3） |
+
+**本工程扩展（原 Java 无，2026-12 新增——AI 投顾逐字输出与执行过程可视化）：**
+
+| 方法 路径 | 传参 | 响应契约 |
+| --- | --- | --- |
+| POST `/api/v1/chat_events` | 同 chat | HTTP 200 `text/event-stream`，每帧 `event: <type>` + `data: <JSON>`（冒号开头为注释行）。type：run_start / llm_start / llm_delta（kind=text·reasoning）/ llm_end / tool_start / tool_end / transfer / text（streamed 标记）/ done（content + trace）/ error（message）。详见 `../ai-agent-server/文件清单-file-manifest.md` 第 9 节 |
 
 错误码：`E0001` 智能体ID不存在；`0001` 未知失败；`0002` 非法参数。
 
